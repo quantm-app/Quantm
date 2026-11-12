@@ -282,3 +282,11 @@ test('without phrase timing the blend moves to a bar line and ends with the song
   // faster playback measures the margins in media seconds
   assert.equal(planVocalClash({ grid: GRID, phrase: false, at: 216, span: 24, dur: 240, outEnd: 222, inOnset: 2, rate: 1.25 }) !== null, true);
 });
+
+test('the incoming onset is in the outgoing song\'s seconds: a faster incoming song (onset / 1.06) clashes where a slower one (onset / 0.94) does not', () => {
+  const base = { grid: GRID, phrase: true, bars: 16, at: 192, span: 32, dur: 240, outEnd: 205 };
+  // 10 s of incoming media: a 3 s tolerance, so 8.5 s of overlap-free time either side of 205 - 192 - 3 = 10
+  assert.equal(planVocalClash({ ...base, inOnset: 10 }), null, 'overlap of exactly 3 s is tolerated (ratio 1 unchanged)');
+  assert.ok(planVocalClash({ ...base, inOnset: 10 / 1.06 }), 'sooner vocal: 3.57 s of overlap moves the blend');
+  assert.equal(planVocalClash({ ...base, inOnset: 10 / 0.94 }), null, 'later vocal: 2.4 s of overlap is tolerated');
+});

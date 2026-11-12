@@ -90,7 +90,7 @@ export function features(track, { memory = null, waveform = null } = {}) {
   if (positive(memory?.bpm) && memory.bpm >= 40 && memory.bpm <= 250) {
     bpm = memory.bpm;
     bpmSource = 'memory';
-    bpmConfidence = Number.isFinite(memory.confidence) ? clamp(memory.confidence, 0.6, 1) : 0.6;
+    bpmConfidence = Number.isFinite(memory.confidence) ? clamp(memory.confidence) : 0.6;
   } else {
     const text = tempoFromText(track);
     const estimate = text ? null : tempoFromWaveform(waveform, track?.duration / 1000);

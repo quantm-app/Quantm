@@ -59,3 +59,16 @@ test('half/double tempo matching preserves the confirmed phrase downbeat as the 
     assert.equal(alignedStart(match, 0, 52), 52);
   }
 });
+
+test('a stalled stream (time not advancing) adds no samples, and advancing playback adds one per tick', () => {
+  const keyed = [];
+  const watcher = new BeatWatcher({ beatEnergy: () => ({ low: 1, high: 0, full: 1 }) });
+  const audio = { currentTime: 10, paused: false, seeking: false };
+  watcher.watched.set(audio, []);
+  watcher.keys.set(audio, { sample: () => keyed.push(audio.currentTime) });
+  for (let i = 0; i < 500; i++) watcher.poll();
+  assert.equal(watcher.watched.get(audio).length, 1);
+  assert.equal(keyed.length, 1, 'nothing new was heard, so the key listener is not fed either');
+  for (let i = 1; i <= 50; i++) { audio.currentTime = 10 + i * 0.01; watcher.poll(); }
+  assert.equal(watcher.watched.get(audio).length, 51);
+});

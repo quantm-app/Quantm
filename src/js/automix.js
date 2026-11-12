@@ -14,6 +14,7 @@ import { ChromaAccumulator, estimateKey } from './keys.js';
 
 const POLL_MS = 10;
 const KEEP_SECONDS = 40;          // how much of each deck's recent playing is kept for analysis
+const MAX_SAMPLES = Math.ceil((KEEP_SECONDS + 5) * 1000 / POLL_MS * 1.5); // safety cap on one deck's samples
 // below this the beat isn't trusted (ambient, spoken word, ...). Tuned on real songs: hip-hop's
 // correct readings score from about 0.25, wrong readings stayed under 0.22
 const MIN_CONFIDENCE = 0.25;
@@ -132,9 +133,12 @@ export class BeatWatcher {
         samples.length = 0;
         this.grids.delete(audio);
       }
+      // A stalled stream keeps the same time: nothing new was heard, so add nothing (and keep the list bounded).
+      if (samples.length && t <= samples.at(-1).t) continue;
       samples.push({ t, v: energy.low, h: energy.high, f: energy.full });
       this.keys.get(audio)?.sample(audio, this.norm);
       this.vocals.get(audio)?.sample(audio, this.norm);
+      if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
       if (samples[0].t < t - KEEP_SECONDS - 5) {
         const keep = samples.findIndex(s => s.t >= t - KEEP_SECONDS);
         samples.splice(0, keep);

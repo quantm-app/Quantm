@@ -158,6 +158,8 @@ class Player extends Emitter {
     const mine = this.copyOf?.track === track ? this.copyOf : null;
     const next = this.nextCopy(track, mine ? mine.index : 0);
     if (next === -1) {
+      // a blend still waiting on or holding this song must end too, or it would stay forever and the listener hear silence
+      this.endFadeInto(deck);
       // every copy is used up: same toast and move on as a stream that would not resolve (once per load)
       if (this.failedLoadId === this.loadId) return;
       this.failedLoadId = this.loadId;
@@ -194,6 +196,11 @@ class Player extends Emitter {
       if (this.fading?.style === 'dropcut' && !this.fading.aborting && (this.fading.incoming === deck || this.fading.outgoing === deck)) this.holdFade();
     });
     a.addEventListener('waiting', live(() => this.emit('buffering', true)));
+    // the song fading in ran dry: hold the blend instead of fading the outgoing song out into silence
+    for (const type of ['waiting', 'stalled']) a.addEventListener(type, () => {
+      const f = this.fading;
+      if (f?.incoming === deck && !a.paused && !a.seeking && a.readyState < 3) this.holdBlendForStall(f);
+    });
     a.addEventListener('playing', live(() => this.emit('buffering', false)));
     a.addEventListener('ended', live(() => this.onEnded()));
     a.addEventListener('error', live(() => this.onMediaError(deck)));
@@ -546,6 +553,20 @@ class Player extends Emitter {
     return (pre?.deck === deck && this.prepared.track === track) || this.fading?.incoming === deck || this.fading?.outgoing === deck;
   }
 
+  /**
+   * The song fading in on this deck will not play: end the fade now. The fade's end turned the beat lock into a tempo
+   * glide on this dead deck, and a fading-in song is being listened to and beat-watched; drop all three before the
+   * deck is unloaded.
+   */
+  endFadeInto(deck) {
+    if (this.fading?.incoming !== deck) return;
+    this.clearMixOutcome();
+    this.cutFade();
+    this.stopLock();
+    this.stopListening(deck.audio);
+    this.beats.unwatch(deck.audio);
+  }
+
   /** SoundCloud wouldn't license a protected song: say so and leave the player in the state a failed load does */
   licenseFailed(deck, track, sourceId) {
     if (deck.sourceId !== sourceId || deck.track !== track) return;
@@ -554,15 +575,7 @@ class Player extends Emitter {
       const loadId = this.loadId;
       // the song was fading in (it is already the current one): end the fade now so the outgoing deck is stopped and
       // every gain is restored, instead of fading out onto a dead deck; the skip below then moves past this song
-      if (this.fading?.incoming === deck) {
-        this.clearMixOutcome();
-        this.cutFade();
-        // the fade's end turned the beat lock into a tempo glide on this dead deck, and a fading-in song is being
-        // listened to and beat-watched; drop all three before the deck is unloaded
-        this.stopLock();
-        this.stopListening(deck.audio);
-        this.beats.unwatch(deck.audio);
-      }
+      this.endFadeInto(deck);
       this.releaseDeck(deck);
       this.loading = false;
       this.emit('buffering', false);
@@ -1192,7 +1205,7 @@ class Player extends Emitter {
       phrase = null; bars = 0;
     } else if (!labOn && this.autoMix) {
       // two singers at once: wait for the outgoing vocals to end, or hold the incoming mids down until they do
-      vocal = this.vocalClash({ dur, rate, grid, span, at, bars, phrase: !!phrase, upcoming });
+      vocal = this.vocalClash({ dur, rate, grid, span, at, bars, phrase: !!phrase, upcoming, stretch: choice.params.stretch });
       if (vocal?.span) { ({ span, at, bars } = vocal); phrase = phrase && { at, span, bars }; }
     }
     this.mixPlan = { loadId: this.loadId, setting: settings.transitionStyle, nextId: upcoming?.id, clashKey: keys, grid, span, at, bars, choice, checkedAt: audio.currentTime,
@@ -1230,7 +1243,7 @@ class Player extends Emitter {
     plan.vocalSig = vocalSig;
     if (plan.lab || (plan.ending.kind !== 'blend' && plan.ending.kind !== 'fallback')) return plan;
     const dur = audio.duration, rate = audio.playbackRate || 1;
-    const vocal = this.vocalClash({ dur, rate, grid: plan.grid, upcoming, ...plan.base });
+    const vocal = this.vocalClash({ dur, rate, grid: plan.grid, upcoming, stretch: plan.choice.params.stretch, ...plan.base });
     const was = plan.vocals;
     const moved = vocal?.span ? vocal : plan.base;
     Object.assign(plan, { span: moved.span, at: moved.at, bars: moved.bars,
@@ -1251,7 +1264,7 @@ class Player extends Emitter {
    * outgoing song's last minute from earlier plays, the incoming song's intro from memory or from pre-playing it.
    * Returns { at, span, bars, shift } (start later), { hold } (hold the incoming mids down) or null.
    */
-  vocalClash({ dur, rate, grid, span, at, bars, phrase, upcoming }) {
+  vocalClash({ dur, rate, grid, span, at, bars, phrase, upcoming, stretch = 0.08 }) {
     const out = this.vocalsOf(this.current), next = this.vocalsOf(upcoming);
     if (!out || !next) return null;
     const { end, heardTo } = new VocalMap(out).outroEnd();
@@ -1265,7 +1278,12 @@ class Player extends Emitter {
     const from = pre ? pre.startAt : Math.max(0, transition.in || 0);
     const first = new VocalMap(next).introStart(from);
     if (first == null) return null;
-    return planVocalClash({ at: at ?? dur - span, span, bars, grid, phrase, dur, rate, outEnd: end, inOnset: first - from });
+    // the incoming song plays `ratio` times faster than the outgoing one once tempo-matched, so its first vocal arrives
+    // (first - from) / ratio of the outgoing song's media seconds later. The real match (startCrossfade) is made only on a
+    // pre-played song and only within the plan's learned stretch limit: estimate it under the same conditions, else ratio 1
+    const gridIn = pre && (pre.grid || this.structureOf(upcoming.id).grid);
+    const ratio = (gridIn && grid && matchTempo(grid, gridIn, stretch)?.ratio) || 1;
+    return planVocalClash({ at: at ?? dur - span, span, bars, grid, phrase, dur, rate, outEnd: end, inOnset: (first - from) / ratio });
   }
 
   /**
@@ -1991,12 +2009,39 @@ class Player extends Emitter {
 
   beginFade() {
     const f = this.fading;
-    if (!f || f.startedAt !== null || this.audio.paused) return;
+    if (!f || f.startedAt !== null) return;
+    if (this.audio.paused) {
+      // the listener's pause waits for play(); a pause from anywhere else (an error path) must not leave a waiting blend to hang
+      if (!f.userPaused && f.style !== 'dropcut' && f.variant !== 'echo-out') this.waitForIncoming(f);
+      return;
+    }
     if (f.style === 'dropcut') { this.beginDropCut(f); return; }
     clearTimeout(f.fallback);
     if (f.variant === 'echo-out') { this.beginEchoOut(f); return; }
-    const norm = this.normalizer;
-    const left = f.seconds * (1 - f.progress);
+    const norm = this.normalizer, a = f.incoming.audio;
+    // never fade the outgoing song out before the incoming one is really producing sound; after a stall that sent no
+    // event, its time must also have moved; and the outgoing song's ramp back to full level must have finished
+    const stuck = f.heldAt != null && Math.abs(a.currentTime - f.heldAt) < 0.2;
+    if (a.readyState < 3 || stuck || (f.restoredAt != null && norm.ctx.currentTime < f.restoredAt)) { this.waitForIncoming(f); return; }
+    let left = f.seconds * (1 - f.progress);
+    if (f.delayed) {
+      // the blend was held up: only the outgoing audio really left can carry it, plus what a loop's unplayed repeats will still add
+      if (this.outgoingSpent(f)) {
+        this.clearMixOutcome();
+        this.logMix('mix', 'The outgoing song ran out while the next one was held up: it starts as a normal song change');
+        this.cutFade();
+        return;
+      }
+      const out = f.outgoing.audio;
+      const lp = f.looper;
+      // a finished or stopped looper stays attached but has no repeats left to play
+      const repeats = lp && !lp.finished ? Math.max(0, lp.loops - lp.passes) * (lp.b - lp.a) : 0;
+      left = Math.max(0.5, Math.min(left, (out.duration - out.currentTime + repeats) / (out.playbackRate || 1)));
+      // seconds stays the length of the whole fade, so a later pause still reads progress as a fraction of it
+      f.seconds = left / Math.max(0.02, 1 - f.progress);
+    }
+    f.delayed = false;
+    f.heldAt = f.restoredAt = null;
     if (!f.announced) { f.announced = true; this.emit('transition', { phase: 'start', from: f.from, to: f.to }); }
     f.startedAt = norm.ctx.currentTime;
     this.openMixRating(f.to);
@@ -2013,6 +2058,83 @@ class Player extends Emitter {
     }
     clearTimeout(f.timer);
     f.timer = setTimeout(() => this.finishFade(f), left * 1000 + 100);
+    this.watchIncoming(f);
+  }
+
+  /** The outgoing song has no audio left to carry a blend */
+  outgoingSpent(f) {
+    const a = f.outgoing.audio;
+    return a.ended || a.currentTime >= a.duration - 0.25;
+  }
+
+  /**
+   * The incoming song is not playing yet: the outgoing song stays at full level and the blend starts once it plays
+   * (checked again on its playing event and every quarter second). If the outgoing song runs out first, this is just a
+   * normal song change: the incoming song starts when it can, with the usual buffering indicator.
+   */
+  waitForIncoming(f) {
+    const a = f.incoming.audio;
+    f.delayed = true;
+    if (f.onPlaying) a.removeEventListener('playing', f.onPlaying);
+    f.onPlaying = () => { if (this.fading === f) this.beginFade(); };
+    a.addEventListener('playing', f.onPlaying, { once: true });
+    clearTimeout(f.fallback);
+    f.fallback = setTimeout(() => {
+      // a listener pause waits for play(), which restarts the blend; the outgoing song's end must not cut it meanwhile
+      if (this.fading !== f || f.startedAt !== null || f.userPaused) return;
+      if (!this.outgoingSpent(f)) { this.beginFade(); return; }
+      this.clearMixOutcome();
+      this.logMix('mix', 'The next song was not ready in time: it starts as a normal song change');
+      this.cutFade();
+    }, 250);
+  }
+
+  /** While a blend runs, notice an incoming song whose time has stopped moving (a stall that sends no event) */
+  watchIncoming(f) {
+    clearInterval(f.watch);
+    const a = f.incoming.audio;
+    let last = a.currentTime, since = performance.now();
+    f.watch = setInterval(() => {
+      const now = performance.now();
+      // a user pause (or a blend already on hold) is not a stall
+      if (this.fading !== f || f.startedAt === null || a.paused || a.currentTime !== last) { last = a.currentTime; since = now; return; }
+      if (now - since >= 1000) this.holdBlendForStall(f, true);
+    }, 250);
+  }
+
+  /**
+   * The incoming song stalled after the blend began. Put everything back as it was before the blend (the outgoing song
+   * ramps back to full level, both decks' scheduled automation is cancelled) and wait for the incoming song to play
+   * again; then a fresh plain fade finishes the hand-over (no re-beat-matching). Without outgoing audio left, the
+   * incoming song just takes over at full level.
+   */
+  holdBlendForStall(f, noProgress = false) {
+    if (this.fading !== f || f.style === 'dropcut' || f.echoScheduled || f.startedAt === null) return;
+    // a stalled mix is never learned as a good one
+    this.clearMixOutcome();
+    if (this.outgoingSpent(f)) { this.logMix('mix', 'The next song stalled with nothing left to blend: it takes over'); this.cutFade(); return; }
+    const norm = this.normalizer, out = f.outgoing.audio, gain = norm.decks?.get(out)?.fade.gain;
+    this.logMix('mix', 'The next song stalled: holding the blend');
+    f.startedAt = null;
+    f.progress = 0;
+    clearTimeout(f.timer);
+    this.stopLock();
+    norm.setFade(f.incoming.audio, 0);
+    norm.holdBass(f.incoming.audio, true, f.bass ? 0 : null, f.bassWidth, f.bassOpts);
+    norm.holdBass(out, false, f.bass ? 0 : null, f.bassWidth, f.bassOpts);
+    if (f.filter) norm.clearLowpass(out);
+    // a short ramp, not a click
+    if (gain) {
+      const now = norm.ctx.currentTime, level = gain.value;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(level, now);
+      gain.linearRampToValueAtTime(1, now + 0.4);
+      f.restoredAt = now + 0.4; // the blend restarts after the ramp, not through it
+    } else norm.setFade(out, 1);
+    // a stall with no event may leave the media looking ready: wait until its time really moves before blending again
+    f.heldAt = noProgress ? f.incoming.audio.currentTime : null;
+    if (f.looper) this.abortLoop(f, 'the next song stalled');
+    this.waitForIncoming(f);
   }
 
   /**
@@ -2248,6 +2370,7 @@ class Player extends Emitter {
     clearTimeout(f.timer);
     clearTimeout(f.fallback);
     clearInterval(f.monitor);
+    clearInterval(f.watch);
     clearInterval(f.armTimer);
     f.armTimer = null;
     f.looper?.stop();
@@ -2426,13 +2549,14 @@ class Player extends Emitter {
     const f = this.fading;
     if (!f) return;
     if (!f.outgoing.audio.ended) f.outgoing.audio.play().catch(() => {});
+    f.userPaused = false;
     this.beginFade();
   }
 
   pause() {
     this.holdFade();
     this.audio.pause();
-    if (this.fading) this.fading.outgoing.audio.pause();
+    if (this.fading) { this.fading.userPaused = true; this.fading.outgoing.audio.pause(); }
     const pre = this.prepared && this.prepared.preroll;
     if (pre && !pre.done) pre.deck.audio.pause();
   }

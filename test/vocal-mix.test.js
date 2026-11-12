@@ -24,7 +24,7 @@ const outroString = (until) => Array.from({ length: 31 }, (_, i) => (140 + 2 * i
 const outro = (until) => ({ intro: '0'.repeat(30), outro: outroString(until), outroFrom: 140 });
 const singsFrom = (seconds) => ({ intro: '0'.repeat(seconds / 2) + '8'.repeat(15 - seconds / 2) + '0'.repeat(15), outro: '-'.repeat(32), outroFrom: 0 });
 
-function fixture(t, { bpm = 175, downbeat = true, out = null, into = null, outroStart = null, canEcho = false, short = false, hls = false, inGrid = true } = {}) {
+function fixture(t, { bpm = 175, downbeat = true, out = null, into = null, outroStart = null, canEcho = false, short = false, hls = false, inGrid = true, inBpm = bpm } = {}) {
   let id = 0;
   const timers = new Map(), calls = [];
   t.mock.method(globalThis, 'setInterval', fn => { timers.set(++id, fn); return id; });
@@ -63,7 +63,7 @@ function fixture(t, { bpm = 175, downbeat = true, out = null, into = null, outro
   t.mock.method(p, 'notify', () => {});
   const g = grid(bpm);
   mixmemory.learn(from.id, { grid: { ...g, downbeat: downbeat ? g.downbeat : undefined }, vocals: out || undefined, outroStart: outroStart ?? undefined });
-  if (inGrid) mixmemory.learn(to.id, { grid: g, vocals: into || undefined });
+  if (inGrid) mixmemory.learn(to.id, { grid: grid(inBpm), vocals: into || undefined });
   else mixmemory.learn(to.id, { vocals: into || undefined });
   return { p, from, to, outgoing, incoming, calls, timers, echoes, g };
 }
@@ -524,4 +524,73 @@ test('changing the speed during a loop re-times the rest of the blend at the new
   assert.equal(f.looper, null, 'the loop is stopped');
   assert.equal(outgoing.audio.playbackRate, 2);
   near(f.seconds, left / 2, 1e-6, 'the fade covers what is left at 2x, not at 1x');
+});
+
+test('a tempo-matched incoming song reaches its first vocal sooner or later in the outgoing song\'s time (its onset is divided by the match ratio)', t => {
+  const control = fixture(t);
+  control.p.audio.currentTime = 170;
+  const normal = control.p.planMix(control.outgoing.audio, DUR);
+  // outgoing vocals end 12 s into the blend (the memory keeps them in 2 s slots); the incoming song sings from its 10th second
+  const until = Math.ceil((normal.at + 12 - 140) / 2) * 2 + 140;
+  const clash = (inBpm, stretch = 0.08) => {
+    const { p, to, incoming, outgoing } = fixture(t, { out: outro(until), into: singsFrom(10), inBpm });
+    p.audio.currentTime = 170;
+    const planned = p.planMix(outgoing.audio, DUR);
+    prepare(p, to, incoming, grid(inBpm)); // the next song is pre-played: the match is made
+    return p.vocalClash({ dur: DUR, rate: 1, grid: planned.grid, upcoming: to, span: normal.span, at: normal.at, bars: normal.bars, phrase: true, stretch });
+  };
+  const outEnd = until, overlap = onset => Math.min(outEnd, normal.at + normal.span) - (normal.at + onset);
+  // sanity of the setup: the overlap sits close to the 3 s tolerance either side of ratio 1
+  assert.ok(overlap(10 / 1.06) > 3 && overlap(10 / 0.94) < overlap(10 / 1.06));
+  const same = clash(175), faster = clash(175 / 1.06), slower = clash(175 / 0.94);
+  assert.equal(same === null, overlap(10) <= 3, 'ratio 1: the incoming onset is used as it is');
+  assert.equal(faster === null, overlap(10 / 1.06) <= 3, 'the incoming song speeds up: its vocal comes sooner');
+  assert.equal(slower === null, overlap(10 / 0.94) <= 3, 'the incoming song slows down: its vocal comes later');
+});
+
+test('the vocal plan estimates the tempo match under the learned stretch limit and only with a pre-played song, as startCrossfade makes it', t => {
+  const control = fixture(t);
+  control.p.audio.currentTime = 170;
+  const normal = control.p.planMix(control.outgoing.audio, DUR);
+  const until = Math.ceil((normal.at + 12 - 140) / 2) * 2 + 140;
+  const inBpm = 175 / 0.94; // 6% apart: matched, the incoming song would play at 0.94 and its vocal arrive 0.6 s later
+  const setup = () => {
+    const x = fixture(t, { out: outro(until), into: singsFrom(10), inBpm });
+    x.p.audio.currentTime = 170;
+    x.plan = x.p.planMix(x.outgoing.audio, DUR);
+    return x;
+  };
+  const clashOf = (x, extra) => x.p.vocalClash({ dur: DUR, rate: 1, grid: x.plan.grid, upcoming: x.to, span: normal.span, at: normal.at, bars: normal.bars, phrase: true, ...extra });
+  // an 8% limit matches a 6% difference: the slowed incoming song sings later, so the overlap is within tolerance
+  const wide = setup(); prepare(wide.p, wide.to, wide.incoming, grid(inBpm));
+  assert.equal(clashOf(wide, { stretch: 0.08 }), null, 'ratio 0.94: no change needed');
+  // a learned stretch of 2% rejects the match, so the incoming song keeps its rate and sings on time: the plan must move
+  const narrow = setup(); prepare(narrow.p, narrow.to, narrow.incoming, grid(inBpm));
+  assert.ok(clashOf(narrow, { stretch: 0.02 }), 'ratio 1: the singers overlap, the start moves later');
+  // the real match with the same learned limit is not made either: no beat lock on the incoming deck
+  narrow.plan.choice = { ...narrow.plan.choice, params: { ...narrow.plan.choice.params, stretch: 0.02 } };
+  narrow.p.mixPlan = narrow.plan;
+  t.mock.method(narrow.p.beats, 'grid', () => narrow.plan.grid);
+  narrow.outgoing.audio.currentTime = narrow.plan.grid.downbeat + 12 * narrow.plan.grid.period * 4;
+  narrow.p.startCrossfade();
+  assert.ok(narrow.p.fading);
+  assert.equal(narrow.p.lock, null, 'startCrossfade refused the match under the 2% limit');
+  const accepted = setup(); prepare(accepted.p, accepted.to, accepted.incoming, grid(inBpm));
+  accepted.plan.choice = { ...accepted.plan.choice, params: { ...accepted.plan.choice.params, stretch: 0.08 } };
+  accepted.p.mixPlan = accepted.plan;
+  t.mock.method(accepted.p.beats, 'grid', () => accepted.plan.grid);
+  accepted.outgoing.audio.currentTime = accepted.plan.grid.downbeat + 12 * accepted.plan.grid.period * 4;
+  accepted.p.startCrossfade();
+  assert.ok(accepted.p.lock, 'with an 8% limit the match is made');
+  // no pre-played song: no match is made later, so none is assumed
+  const none = setup();
+  assert.ok(clashOf(none, { stretch: 0.08 }), 'ratio 1 without a pre-played song: the singers overlap');
+  // the plan itself passes the plan's own learned stretch
+  const planned = setup(); prepare(planned.p, planned.to, planned.incoming, grid(inBpm));
+  const seen = [];
+  const real = planned.p.vocalClash;
+  t.mock.method(planned.p, 'vocalClash', function (args) { seen.push(args.stretch); return real.call(this, args); });
+  planned.p.mixPlan = null;
+  const again = planned.p.planMix(planned.outgoing.audio, DUR);
+  assert.deepEqual(seen, [again.choice.params.stretch]);
 });

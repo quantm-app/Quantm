@@ -151,7 +151,7 @@ test('features parses tags and follows the complete tempo priority', () => {
   assert.equal(fromMemory.genre, 'hard dance');
   assert.deepEqual(fromMemory.tags, ['trance', 'hard dance']);
   assert.deepEqual(fromMemory.energy, energyShape(waveform));
-  assert.equal(features(track, { memory: { bpm: 130, confidence: 0.1 } }).bpmConfidence, 0.6);
+  assert.equal(features(track, { memory: { bpm: 130, confidence: 0.1 } }).bpmConfidence, 0.1, 'a weak remembered reading is not raised');
   assert.equal(features(track, { memory: { bpm: 130, confidence: 2 } }).bpmConfidence, 1);
   assert.equal(features(track, { memory: { bpm: NaN, confidence: 1 } }).bpmSource, 'soundcloud');
   for (const [field, source, bpm] of [['bpm', 'soundcloud', 128], ['title', 'title', 140],
@@ -372,4 +372,13 @@ test('how transitions went steers the choice: a liked pair wins, a pair that wen
   assert.ok(blendCost(song(1), song(9, 'dubstep'), { history }).cost > blendCost(song(1), song(9, 'dubstep')).cost);
   // pickNext follows it
   assert.deepEqual(pickNext(song(1), [song(3), song(9), song(2)], { history, random: () => 0 }), [2]);
+});
+
+test('a remembered tempo keeps its own weak confidence and never produces NaN in the blend cost', () => {
+  const weak = features({ id: 1, duration: 200000 }, { memory: { bpm: 128, confidence: 0.3 } });
+  assert.equal(weak.bpmConfidence, 0.3);
+  assert.equal(features({ id: 2, duration: 200000 }, { memory: { bpm: 128, confidence: 0 } }).bpmConfidence, 0);
+  assert.equal(features({ id: 3, duration: 200000 }, { memory: { bpm: 128 } }).bpmConfidence, 0.6, 'no stored confidence: the old default');
+  const cost = blendCost(weak, features({ id: 4, duration: 200000 }, { memory: { bpm: 130, confidence: 0.9 } }));
+  assert.ok(Number.isFinite(cost.cost));
 });
