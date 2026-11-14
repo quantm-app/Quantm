@@ -21,6 +21,7 @@ import { mountPlayerBar } from './playerbar.js';
 import { bindServices, iconButton, button, menu, toast, avatar, go, playlistHref, addCueHere, offlineTrackList } from './ui.js';
 import { getCues, setMixIn, setMixOut } from './cues.js';
 import { formatCueTime } from './cue-time.js';
+import { statusDecision, errorDecision, KEEP_SCREENS } from './boot-decision.js';
 
 bindServices(store, player, api);
 applyTheme();
@@ -58,24 +59,57 @@ const app = document.getElementById('app');
 async function boot() {
   lab.reload(); // Lab DJ recipes (bundled with the app)
   // can this Electron play Widevine (label) streams? Answered before any track list or session renders
-  const [{ loggedIn }] = await Promise.all([window.native.auth.status(), probeDrm()]);
+  const [status] = await Promise.all([window.native.auth.status(), probeDrm()]);
   retryDrmProbe(); // the Widevine module may still be installing on a first launch; keep trying in the background
-  if (!loggedIn) return showLogin();
+  const first = statusDecision(status);
+  if (first.screen === 'keep') return showKeepSignIn(first.reason);
+  if (first.screen === 'login') return showLogin(undefined, first.reason);
+  // an expired token can take a few seconds to renew: show a plain screen instead of an empty window
+  const waiting = setTimeout(showSigningIn, 1500);
   try {
     await store.init();
+    clearTimeout(waiting);
   } catch (error) {
-    if (error.status === 401 || error.status === 403) return showLogin('Your SoundCloud login expired. Please sign in again.');
-    // offline is not a logged-out state: keep the login and retry when the connection is back
+    clearTimeout(waiting);
+    const next = errorDecision(error);
+    if (next.screen === 'login') return showLogin(next.message, next.reason, true); // the saved token was just rejected
+    if (next.screen === 'keep') return showKeepSignIn(next.reason);
     return showOffline();
   }
   await offline.init();
   mountShell();
 }
 
-async function showOffline() {
+function showSigningIn() {
+  clear(app);
+  app.append(h('div.login.offline-screen',
+    h('div.login-drag'),
+    h('div.login-card',
+      h('div.login-logo', icon('logo', 64)),
+      h('h1', 'Signing you in'),
+      h('p.muted', 'Connecting to SoundCloud. This can take a few seconds.')
+    )
+  ));
+}
+
+// Keeps the saved sign-in: the sign-in could not be read, or SoundCloud blocked the request (not a 401).
+// "Try again" reloads the window (only when clicked), so start-up runs fresh and nothing from this screen is left
+// listening; "Sign in again" shows the full sign-in screen, where the token just refused is not taken back.
+function showKeepSignIn(reason) {
+  window.native.auth.note('keep:' + reason).catch(() => {});
+  const text = KEEP_SCREENS[reason];
+  return showOffline({
+    title: text.title,
+    message: text.message,
+    retry: () => location.reload(),
+    secondary: () => showLogin(undefined, undefined, true)
+  });
+}
+
+async function showOffline(keep) {
   clear(app);
   let retrying = false;
-  const retry = async () => {
+  const retry = keep ? keep.retry : async () => {
     if (retrying) return;
     retrying = true;
     try {
@@ -88,14 +122,15 @@ async function showOffline() {
       retrying = false;
     }
   };
-  window.addEventListener('online', retry);
+  if (!keep) window.addEventListener('online', retry);
   const screen = h('div.login.offline-screen',
     h('div.login-drag'),
     h('div.login-card',
       h('div.login-logo', icon('logo', 64)),
-      h('h1', "You're offline"),
-      h('p.muted', "Quantm couldn't reach SoundCloud. It will reconnect on its own when your connection is back."),
-      button('Try again', retry, 'btn-primary.btn-lg')
+      h('h1', keep ? keep.title : "You're offline"),
+      h('p.muted', keep ? keep.message : "Quantm couldn't reach SoundCloud. It will reconnect on its own when your connection is back."),
+      button('Try again', retry, 'btn-primary.btn-lg'),
+      keep ? h('button.link-btn', { onclick: keep.secondary }, 'Sign in again') : null
     )
   );
   app.append(screen);
@@ -121,8 +156,10 @@ async function showOffline() {
 // Login screen
 // ---------------------------------------------------------------------------
 
-function showLogin(message) {
+// force: the saved token was rejected or refused, so the sign-in window must not take that same token back from its session
+function showLogin(message, reason, force = false) {
   clear(app);
+  if (reason) window.native.auth.note('login:' + reason).catch(() => {});
   const tokenInput = h('input.input', { placeholder: 'oauth_token cookie value' });
   const clientInput = h('input.input', { placeholder: 'client_id (optional, found automatically)' });
   const manual = h('div.login-manual.hidden',
@@ -143,7 +180,7 @@ function showLogin(message) {
       h('p.muted', 'A desktop app for SoundCloud.'),
       message ? h('div.login-error', message) : null,
       button('Sign in with SoundCloud', async () => {
-        const ok = await window.native.auth.login();
+        const ok = await window.native.auth.login(force);
         if (ok) location.reload();
       }, 'btn-primary.btn-lg'),
       h('button.link-btn', { onclick: () => manual.classList.toggle('hidden') }, 'Enter a token manually'),

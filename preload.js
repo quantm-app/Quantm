@@ -6,8 +6,9 @@ const { contextBridge, ipcRenderer, webFrame } = require('electron');
 contextBridge.exposeInMainWorld('native', {
   auth: {
     status: () => ipcRenderer.invoke('auth:status'),
-    login: () => ipcRenderer.invoke('auth:login'),
+    login: (force) => ipcRenderer.invoke('auth:login', force === true),
     logout: () => ipcRenderer.invoke('auth:logout'),
+    note: (reason) => ipcRenderer.invoke('auth:note', reason),
     setManual: (token, clientId) => ipcRenderer.invoke('auth:setManual', { token, clientId })
   },
   api: (request) => ipcRenderer.invoke('api:request', request),

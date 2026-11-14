@@ -33,6 +33,7 @@
       "updater.js",
       "offline.js",
       "crashlog.js",
+      "auth-store.js",
       "import-sources.js",
       "window-snap.js",
       "discord.js",
