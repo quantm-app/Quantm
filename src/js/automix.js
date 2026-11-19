@@ -283,12 +283,14 @@ export const PHRASE_LEAD = ANALYZE_SECONDS + 1; // media seconds of look-ahead t
  *   factor: the learned length factor (the nearest whole-phrase length to what it asks for is used)
  * Returns { at, span, bars } or null (no downbeat, mix would be too short, start too early or too soon): then the beat-aligned timing stands.
  */
-export function phraseMix({ grid, dur, now = 0, rate = 1, outroStart = null, factor = 1, maxSeconds = MAX_MIX_SECONDS }) {
+export function phraseMix({ grid, dur, now = 0, rate = 1, outroStart = null, factor = 1, maxSeconds = MAX_MIX_SECONDS,
+  minBars = 0, askBars = null, room = Infinity }) {
   if (!grid?.phrase || !(grid.period > 0) || !Number.isFinite(grid.downbeat) || !(grid.confidence >= MIN_PHRASE_CONFIDENCE) ||
       !(dur > 0)) return null;
   const bar = 4 * grid.period, line = PHRASE_LINE * bar, origin = grid.downbeat;
-  const want = mixSeconds(grid, rate, factor, Math.max(maxSeconds, MAX_MIX_SECONDS)) / bar; // a lower ceiling (clashing keys) keeps the usual ask
-  const fits = PHRASE_BARS.filter(bars => bars * bar <= maxSeconds * rate + 1e-6);
+  // askBars/minBars/room serve the longer blends (longBlend): a fixed ask, a shortest length, and the most media seconds the mix may span
+  const want = askBars || mixSeconds(grid, rate, factor, Math.max(maxSeconds, MAX_MIX_SECONDS)) / bar; // a lower ceiling (clashing keys) keeps the usual ask
+  const fits = PHRASE_BARS.filter(bars => bars >= minBars && bars * bar <= maxSeconds * rate + 1e-6 && bars * bar <= room + 1e-6);
   const lengths = fits.filter(bars => bars >= 8).length ? fits.filter(bars => bars >= 8) : fits.slice(-1);
   if (!lengths.length) return null;
   const earliest = Math.max(now + PHRASE_LEAD * rate, dur * 0.75), slack = 0.3 * rate;
@@ -309,6 +311,68 @@ export function phraseMix({ grid, dur, now = 0, rate = 1, outroStart = null, fac
   // a song that doesn't end near a phrase of its own (more than a phrase or ~20 s of it would be skipped) keeps the beat-aligned timing
   if (!best || (outroStart == null ? best.tail > Math.min(PHRASE_LINE * bar, 20 * rate) : Math.abs(best.at - outroStart) > line)) return null;
   return { at: best.at, span: best.span, bars: best.bars };
+}
+
+// ---- longer blends: a pair that fits well may blend over a whole 16 or 32 bars, past the usual 24 s ----
+
+export const LONG_MIX_SECONDS = 48;     // hard cap (seconds of the outgoing song at normal speed) for a longer blend
+export const LONG_MIX_STRETCH = 0.03;   // the two tempos must match within this much speed change (same-time only: no half or double time)
+export const LONG_MIN_BARS = 16;        // a longer blend is at least this many bars, and always a whole phrase (16 or 32)
+export const LONG_KEYS = ['same', 'relative', 'neighbor']; // Camelot relations (keys.js) that may blend long
+const LONG_GRID_CONFIDENCE = 0.6;       // both beat grids must be at least this firm, with a heard downbeat
+const LONG_MIN_LEARNED = 0.95;          // a learned length (mixlearn base, not the random try) below this: taste learning wants shorter blends here, so the usual length stays
+const LONG_ASK_32 = 1.1;                // a learned length at or above this asks for 32 bars rather than 16
+const LONG_OUTRO_SLACK = 1;             // bars: the blend may begin this much before the outgoing song's drums leave
+
+/**
+ * Whether a pair fits well enough for a blend longer than the usual 24 s, and how long to ask for. Everything is
+ * checked on what is known when the mix is planned; any doubt keeps today's blend (`ok: false` with the reason).
+ *   grid, gridIn: the two songs' beat grids (firm, with a heard downbeat each)   relation: mixorder.keyRelation of the pair
+ *   genreStyle: Auto's genre style for the pair (null when it asks for nothing special: quick cut, double drop, filter fade stay as they are)
+ *   base: the learned length factor (mixlearn choice.base.length); under 0.95 shorter blends are preferred; 1.1 and up asks for 32 bars
+ *   incoming: { downbeat, drop (confirmed drop time or null), duration } of the next song
+ * Returns { ok: true, askBars, reason } or { ok: false, why }.
+ */
+export function longBlendFits({ grid, gridIn, relation, genreStyle = null, base = 1, incoming = {}, rate = 1, onlyBars = null }) {
+  const no = why => ({ ok: false, why });
+  if (genreStyle) return no('genre style');
+  if (!LONG_KEYS.includes(relation?.relation) || !relation.sure || relation.clash) return no('keys');
+  const firm = g => g?.phrase && g.period > 0 && Number.isFinite(g.downbeat) && g.confidence >= LONG_GRID_CONFIDENCE;
+  if (!firm(grid) || !firm(gridIn)) return no('beat');
+  const match = matchTempo(grid, gridIn, LONG_MIX_STRETCH);
+  if (!match?.bars || Math.abs(match.ratio - 1) > LONG_MIX_STRETCH) return no('tempo');
+  if (!(base >= LONG_MIN_LEARNED)) return no('learned');
+  const askBars = base >= LONG_ASK_32 ? 32 : LONG_MIN_BARS;
+  // The incoming song must not drop into the middle of the blend, nor run out. Both are judged on where it really starts
+  // (startFor(span): after clamping at 0, a short intro starts the song early) and how far it advances over the whole blend.
+  // A 32-bar ask that would drop mid-blend is shortened to the longest whole phrase that clears the drop (16 bars).
+  const bar = 4 * grid.period, maxSpan = LONG_MIX_SECONDS * rate, ratio = match.ratio || 1;
+  if (onlyBars && onlyBars * bar > maxSpan + 1e-6) return no('too long'); // e.g. a slower playback speed stretched a planned blend past the ceiling
+  const downbeat = Number.isFinite(incoming.downbeat) ? incoming.downbeat : gridIn.downbeat;
+  const startFor = incoming.startFor || (span => Math.max(0, downbeat - span / 2));
+  let why = 'incoming drop';
+  for (const bars of [32, 16].filter(b => onlyBars ? b === onlyBars : b <= askBars)) {
+    const span = Math.min(maxSpan, bars * bar);
+    if (!incomingClearsDrop({ drop: incoming.drop, startAt: startFor(span), span, ratio })) { why = 'incoming drop'; continue; }
+    if (incoming.duration > 0 && incoming.duration < 2 * span + 30) { why = 'incoming length'; continue; }
+    return { ok: true, askBars: bars, reason: `keys and tempos match: ${bars}-bar blend` };
+  }
+  return no(why);
+}
+
+/** Whether the incoming song's drop stays out of a blend: the blend plays `span * ratio` seconds of it from `startAt`. A drop already behind the start (or unknown) is no concern. */
+export function incomingClearsDrop({ drop, startAt, span, ratio = 1 }) {
+  if (!Number.isFinite(drop)) return true;
+  return drop < startAt - 1 || drop >= startAt + span * ratio - 1;
+}
+
+/** Where a longer blend runs: phraseMix with the longer ceiling, a phrase of at least 16 bars, and no more than the outgoing song's own outro (known outro: from one bar before the drums leave). null: keep the usual blend. */
+export function longPhraseMix({ grid, dur, now, rate = 1, outroStart = null, askBars = LONG_MIN_BARS, factor = 1 }) {
+  if (!(grid?.period > 0)) return null;
+  const bar = 4 * grid.period;
+  const room = Number.isFinite(outroStart) ? Math.max(0, dur - outroStart) + LONG_OUTRO_SLACK * bar : Infinity;
+  return phraseMix({ grid, dur, now, rate, outroStart: Number.isFinite(outroStart) ? outroStart : null, factor, maxSeconds: LONG_MIX_SECONDS,
+    minBars: LONG_MIN_BARS, askBars, room });
 }
 
 // how much a start on a phrase line is worth, counted in bars of distance from the ideal start (the song's own

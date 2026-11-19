@@ -8,6 +8,7 @@
 // bucket with fewer than MIN_OUTCOMES outcomes starts from the tempo-only values.
 const KEY = 'quantm.mixlearn';
 const RATE = 0.1;
+const LONG_BAD_STEP = 0.04;
 const FIELDS = ['length', 'dj', 'stretch'];
 const BUCKETS = ['slow', 'mid', 'fast', 'faster', 'nobeat'];
 // the genre transitions (transitions.js) are tallied apart from the smooth blend: their length isn't the blend's
@@ -171,7 +172,9 @@ export function record(choice, outcome) {
   const sign = outcome === 'good' ? 1 : -1;
   // Step by the variation that was tried, applied to what is learned now.
   // only a smooth blend teaches the blend settings: the other styles have their own length and shape
-  const step = field => choice.style && choice.style !== 'blend' ? 0 : sign * RATE * (params[field] - base[field]);
+  // a longer blend (automix.js longBlendFits) that was rated down also nudges the learned length shorter, so it stops being offered
+  const step = field => choice.style && choice.style !== 'blend' ? 0 :
+    sign * RATE * (params[field] - base[field]) - (field === 'length' && choice.long && sign < 0 ? LONG_BAD_STEP : 0);
   const tempoEntry = buckets[parsed.tempo] || (buckets[parsed.tempo] = fresh());
   const genreEntry = parsed.family ? genres[choice.bucket] || (genres[choice.bucket] = fresh()) : null;
   for (const entry of [tempoEntry, genreEntry]) {

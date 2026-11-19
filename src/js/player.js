@@ -7,7 +7,7 @@ import { store, settings, saveSettings } from './store.js';
 import { toast } from './ui.js';
 import { Normalizer } from './normalizer.js';
 import { applyCurve } from './transition-model.js';
-import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD } from './automix.js';
+import { BeatWatcher, BeatLock, KeyListener, ANALYZE_SECONDS, ANALYZE_MAX_SECONDS, MAX_MIX_SECONDS, matchTempo, alignedStart, mixSeconds, memoryGrid, phraseMix, labBlendStart, shortenForClash, PHRASE_LEAD, LONG_MIX_SECONDS, LONG_MIX_STRETCH, longBlendFits, longPhraseMix } from './automix.js';
 import { mergeKey, camelot, keyName } from './keys.js';
 import { VocalRecorder, VocalMap, VOCAL_LEVEL, mergeVocals, planVocalClash } from './vocals.js';
 import { usableBlend, findCleanBar, loopPlanFor, echoPlan, chooseEnding } from './endings.js';
@@ -646,6 +646,8 @@ class Player extends Emitter {
     if (auto && !t.custom) this.planDoubleDrop(audio, dur);
     const plan = auto && !t.custom ? this.planMix(audio, dur) : null;
     if (plan && !plan.span) return; // still listening
+    // a longer blend is checked against what pre-playing the next song heard, before the launch time is acted on
+    if (plan?.long) this.revalidateLong(plan, { audio });
     const span = plan ? plan.span : t.fade * (audio.playbackRate || 1); // media seconds the fade covers
     // a mix-out point wins, unless you've skipped well past it (then the song plays on)
     let mixAt = t.out != null && t.out < dur - 0.25 && audio.currentTime <= t.out + 3 ? t.out : null;
@@ -1040,14 +1042,15 @@ class Player extends Emitter {
    * Where the next song starts in an Auto mix: its own mix-in point if it has one; otherwise, when
    * its intro has no drums for a while, late enough that its drums arrive at the bass swap.
    */
-  autoStartAt(track, cueIn) {
-    if (cueIn > 0 || !this.mixPlan) return Math.max(0, cueIn || 0);
+  autoStartAt(track, cueIn, span = null) {
+    // span: media seconds of a blend that is not (yet) the plan's own, to see where the next song would start for it
+    if (cueIn > 0 || (!this.mixPlan && span == null)) return Math.max(0, cueIn || 0);
     // a double drop starts it a build before its drop, so the two drops meet (planDoubleDrop)
-    if (this.mixPlan.doubleDrop?.trackId === track.id) return this.mixPlan.doubleDrop.startAt;
+    if (span == null && this.mixPlan.doubleDrop?.trackId === track.id) return this.mixPlan.doubleDrop.startAt;
     const known = this.structureOf(track.id);
     if (!(known.drumsIn > 4)) return 0;
     // an echo-out brings the next song in at full on one beat: its drums should arrive then, not halfway through
-    const half = this.mixPlan.ending?.kind === 'echo-out' ? 0 : this.mixPlan.span / (this.audio.playbackRate || 1) / 2 * this.rate;
+    const half = span == null && this.mixPlan.ending?.kind === 'echo-out' ? 0 : (span ?? this.mixPlan.span) / (this.audio.playbackRate || 1) / 2 * this.rate;
     const g = known.grid;
     // never so late that the song can't finish the mix and play on for a while after it
     const length = (track.duration || 0) / 1000;
@@ -1143,20 +1146,25 @@ class Player extends Emitter {
     const vocalSig = previous ? this.vocalSig(upcoming) : null;
     // new knowledge about singing only re-checks the vocal handling of the plan as it stands (its timing is kept)
     const keep = () => previous.vocalSig !== vocalSig && previous.base ? this.replanVocals(previous, { audio, upcoming, vocalSig }) : previous;
-    if (previous?.grid) {
-      const oriented = orientGrid(previous.grid, tempoOptions(this.current, this.structureOf(this.current.id).grid?.bpm));
-      if (oriented.period === previous.grid.period) return keep();
-    } else if (previous && audio.currentTime - previous.checkedAt < 2) return keep();
     const rate = audio.playbackRate || 1;
     const left = dur - audio.currentTime;
-    // Lab DJ blends can run over a minute: they need the beat and the decision earlier
-    const labOn = this.labActive();
-    if (left < (labOn ? lab.MAX_BLEND_SECONDS + AUTO_LEAD : AUTO_LISTEN) * rate) this.beats.watch(audio);
     // decide just before the longest mix's look-ahead would have to begin
     // a filter fade is a long blend: it is looked for a little earlier (tags, memory and the waveform say so before the beat is heard)
     const soon = max => left <= (max + AUTO_LEAD + 1) * rate;
-    if (!soon(labOn ? lab.MAX_BLEND_SECONDS : FILTER_MAX_SECONDS)) return { span: 0 };
-    if (!labOn && !soon(MAX_MIX_SECONDS) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
+    // a longer blend planned early (before the usual plan's own time) plans its usual fallback again once that time comes,
+    // so the fallback is the blend an ordinary song would get
+    const staleUsual = !!(previous?.long?.early || previous?.earlyUsual) && soon(MAX_MIX_SECONDS);
+    if (previous?.grid && !staleUsual) {
+      const oriented = orientGrid(previous.grid, tempoOptions(this.current, this.structureOf(this.current.id).grid?.bpm));
+      if (oriented.period === previous.grid.period) return keep();
+    } else if (previous && !staleUsual && audio.currentTime - previous.checkedAt < 2) return keep();
+    // Lab DJ blends can run over a minute: they need the beat and the decision earlier
+    const labOn = this.labActive();
+    if (left < (labOn ? lab.MAX_BLEND_SECONDS + AUTO_LEAD : AUTO_LISTEN) * rate) this.beats.watch(audio);
+    // a pair that may blend long (keys and tempos known to fit) is looked at as early as a filter fade
+    const longMaybe = !labOn && this.autoMix && this.longBlendMaybe(upcoming);
+    if (!soon(labOn ? lab.MAX_BLEND_SECONDS : longMaybe ? Math.max(FILTER_MAX_SECONDS, LONG_MIX_SECONDS) : FILTER_MAX_SECONDS)) return { span: 0 };
+    if (!labOn && !soon(MAX_MIX_SECONDS) && !(longMaybe && soon(LONG_MIX_SECONDS)) && !(this.autoMix && this.genreChoice(upcoming).style === 'filterfade')) return { span: 0 };
     const known = this.structureOf(this.current.id);
     const grid = this.outgoingGrid(audio, dur);
     const filter = !labOn && this.autoMix && this.genreChoice(upcoming, { grid }).style === 'filterfade';
@@ -1188,30 +1196,61 @@ class Player extends Emitter {
     let phrase = labBlend ? (labStart?.phrase ? labStart : null) : phraseMix({ grid, dur, now: audio.currentTime, rate, factor: choice.params.length, maxSeconds: maxMix,
       outroStart: outro >= 6 * rate && outro <= maxMix * rate ? known.outroStart : null });
     if (phrase) span = phrase.span;
+    // a pair that fits well (keys, tempos, grids, learned taste) may blend over a whole 16 or 32 bars, past the usual 24 s
+    const long = !labOn && !labBlend && !filter && this.autoMix && !previous?.earlyUsual ? this.planLongBlend({ audio, dur, rate, grid, upcoming, choice, known, genreStyle: this.genreChoice(upcoming, { grid }).style }) : null;
+    let longer = long && long.span > (phrase?.span ?? span) + 1e-6 ? long : null;
+    // planned this early only for the sake of a longer blend: without one the ordinary plan waits for its own time, as it always did
+    const early = !labOn && !filter && !soon(MAX_MIX_SECONDS);
+    if (early && !longer) return { span: 0 };
+    const usualPhrase = phrase, usualSpan = span;
     // Keys that clash are heard while both songs play their melodies: blend for half as long (the bass and mid
     // hand-over is tightened too, startCrossfade). The key is never shifted: that needs a different playback rate.
     const clash = !labBlend && this.autoMix ? this.keyClashTo(upcoming) : null;
-    const shorter = clash && shortenForClash({ span, phrase, grid, dur, now: audio.currentTime, rate, factor: choice.params.length,
-      outroStart: outro >= 6 * rate && outro <= maxMix * rate ? known.outroStart : null });
-    if (shorter) { span = shorter.span; phrase = shorter.phrase; }
-    let at = labStart ? labStart.at : phrase ? phrase.at : null, bars = labStart ? labStart.bars : phrase ? phrase.bars : 0;
-    const base = { span, at, bars, phrase: !!phrase }; // the plan before any vocal handling
-    // A song whose beat stops just before the end has no outro to blend over: a DJ loops its last clean bars or
-    // throws an echo (endings.js). Lab DJ keeps its own plans.
-    const ending = labOn || !this.autoMix ? { kind: 'blend' } : this.planEnding({ audio, dur, rate, grid, known, span, at });
-    let vocal = null;
-    if (ending.kind === 'loop' || ending.kind === 'echo-out') {
-      ({ span, at } = ending.plan);
-      phrase = null; bars = 0;
-    } else if (!labOn && this.autoMix) {
-      // two singers at once: wait for the outgoing vocals to end, or hold the incoming mids down until they do
-      vocal = this.vocalClash({ dur, rate, grid, span, at, bars, phrase: !!phrase, upcoming, stretch: choice.params.stretch });
-      if (vocal?.span) { ({ span, at, bars } = vocal); phrase = phrase && { at, span, bars }; }
+    const outroAt = outro >= 6 * rate && outro <= maxMix * rate ? known.outroStart : null;
+    // The rest of the plan: clash shortening, the ending, vocal handling. The usual plan is shaped the same way beside a longer one,
+    // so it can stand in whole (launch time, start of the next song, vocals) if the longer blend does not qualify at launch.
+    const shape = (ph, sp) => {
+      let span = sp, phrase = ph;
+      const shorter = clash && shortenForClash({ span, phrase, grid, dur, now: audio.currentTime, rate, factor: choice.params.length, outroStart: outroAt });
+      if (shorter) { span = shorter.span; phrase = shorter.phrase; }
+      let at = labStart ? labStart.at : phrase ? phrase.at : null, bars = labStart ? labStart.bars : phrase ? phrase.bars : 0;
+      const base = { span, at, bars, phrase: !!phrase }; // the plan before any vocal handling
+      // A song whose beat stops just before the end has no outro to blend over: a DJ loops its last clean bars or
+      // throws an echo (endings.js). Lab DJ keeps its own plans.
+      const ending = labOn || !this.autoMix ? { kind: 'blend' } : this.planEnding({ audio, dur, rate, grid, known, span, at });
+      let vocal = null;
+      if (ending.kind === 'loop' || ending.kind === 'echo-out') {
+        ({ span, at } = ending.plan);
+        phrase = null; bars = 0;
+      } else if (!labOn && this.autoMix) {
+        // two singers at once: wait for the outgoing vocals to end, or hold the incoming mids down until they do
+        vocal = this.vocalClash({ dur, rate, grid, span, at, bars, phrase: !!phrase, upcoming, stretch: choice.params.stretch });
+        if (vocal?.span) { ({ span, at, bars } = vocal); phrase = phrase && { at, span, bars }; }
+      }
+      return { span, at, bars, phrase, base, ending, vocal, shorter, vocals: vocal && (vocal.span ? { shift: vocal.shift } : { hold: vocal.hold }) };
+    };
+    // the usual time has come for a longer blend planned early: only its fallback is made again, the longer blend itself stands
+    if (staleUsual && previous.long) {
+      const u = shape(usualPhrase, usualSpan);
+      Object.assign(previous.long, { early: false, usual: { span: u.span, at: u.at, bars: u.bars, base: u.base, ending: u.ending, vocals: u.vocals } });
+      return keep();
     }
+    let shaped = shape(longer ? { at: longer.at, span: longer.span, bars: longer.bars } : phrase, longer ? longer.span : span);
+    // a loop or echo-out ending replaces the longer blend's timing: no longer blend then
+    if (longer && shaped.ending.kind !== 'blend') { longer = null; shaped = shape(usualPhrase, usualSpan); }
+    const usual = longer ? shape(usualPhrase, usualSpan) : null;
+    // long only if the blend that is left (after clash shortening and vocal handling) is past the usual cap
+    const isLong = !!longer && shaped.span > MAX_MIX_SECONDS * rate + 1e-6;
+    choice = isLong ? { ...choice, long: true } : choice.long ? { ...choice, long: false } : choice;
+    const { at, bars, base, ending, vocal, shorter } = shaped;
+    span = shaped.span; phrase = shaped.phrase;
     this.mixPlan = { loadId: this.loadId, setting: settings.transitionStyle, nextId: upcoming?.id, clashKey: keys, grid, span, at, bars, choice, checkedAt: audio.currentTime,
       clash: clash && { from: clash.from, to: clash.to, shortened: !!shorter },
-      base, ending, vocalSig: vocalSig ?? this.vocalSig(upcoming), vocals: vocal && (vocal.span ? { shift: vocal.shift } : { hold: vocal.hold }),
+      // usual: the whole plan the blend gets if it can't go long after all (restoreUsualPlan)
+      long: isLong ? { reason: longer.reason, early, usual: { span: usual.span, at: usual.at, bars: usual.bars, base: usual.base, ending: usual.ending, vocals: usual.vocals } } : null,
+      base, ending, vocalSig: vocalSig ?? this.vocalSig(upcoming), vocals: shaped.vocals,
       lab: labBlend && { ...labBlend, recipe: pick.recipe, tier: pick.tier } };
+    if (staleUsual && upcoming) this.restageIncoming(upcoming);
     if (ending.kind !== 'blend' && ending.kind !== 'fallback' && previous?.ending?.kind !== ending.kind) {
       this.logMix('plan', `The beat stops before the end of ${quote(this.current)}: ${ending.kind === 'loop' ? 'a loop of its last bars will make room for the blend' : ending.reason}`);
     }
@@ -1219,8 +1258,104 @@ class Player extends Emitter {
     if (clash && !previous?.clash) this.logMix('plan', `Keys clash (${clash.from} → ${clash.to}): ${shorter ? 'shorter blend' : 'blend is already short'}, bass and mids hand over earlier`);
     const tempo = grid ? `${grid.bpm.toFixed(1)} BPM ${grid.to != null ? 'heard just now' : 'from memory or this play'}` : 'no clear beat';
     const beatsLong = grid ? Math.round(span / grid.period) : 0;
-    if (!previous || grid) this.logMix('plan', `Planned the mix out of ${quote(this.current)}: ${tempo}, ${(span / rate).toFixed(1)} s${beatsLong ? ` (${beatsLong} beats)` : ''}${phrase ? `, on the phrase: ${phrase.bars} bars` : labStart ? ', on a bar line' : ''}${!phrase && outro >= 6 * rate && outro <= maxMix * rate ? ' over its outro' : ''}${filter ? ', a long filter fade' : ''}${labBlend ? `, Lab DJ recipe ${pick.recipe.id}${lab.playedNote(pick.recipe, labBlend.bars)}` : `, trying ${Math.round(choice.params.length * 100)}% length`}`);
+    if (!previous || grid) this.logMix('plan', `Planned the mix out of ${quote(this.current)}: ${tempo}, ${(span / rate).toFixed(1)} s${beatsLong ? ` (${beatsLong} beats)` : ''}${phrase ? `, on the phrase: ${phrase.bars} bars` : labStart ? ', on a bar line' : ''}${!phrase && outro >= 6 * rate && outro <= maxMix * rate ? ' over its outro' : ''}${filter ? ', a long filter fade' : ''}${isLong ? `, ${longer.reason}` : ''}${labBlend ? `, Lab DJ recipe ${pick.recipe.id}${lab.playedNote(pick.recipe, labBlend.bars)}` : `, trying ${Math.round(choice.params.length * 100)}% length`}`);
     return this.mixPlan;
+  }
+
+  /** The pre-played listening to `upcoming` (the one `prep` carries; default: the one being prepared), or null */
+  prerollOf(upcoming, prep = this.prepared) {
+    return prep?.loadId === this.loadId && prep.preroll?.track === upcoming ? prep.preroll : null;
+  }
+
+  /** The next song's beat grid as far as it is known (heard while pre-playing, else remembered), with its bar 1 marked when known */
+  incomingGrid(upcoming, prep = this.prepared) {
+    const pre = this.prerollOf(upcoming, prep);
+    const known = this.structureOf(upcoming.id).grid;
+    return this.withBars(pre?.grid || known, known);
+  }
+
+  /** Cheap early check (before the beat is listened to): could this pair blend long? Keys known and fitting, the next song's beat remembered or heard. */
+  longBlendMaybe(upcoming) {
+    if (!upcoming || this.genreChoice(upcoming).style || this.longBlocked(upcoming)) return false;
+    const relation = this.keyRelationTo(upcoming);
+    return !!relation?.sure && !relation.clash && !!this.incomingGrid(upcoming)?.phrase;
+  }
+
+  /** A 30 second preview on either side never blends long: its metadata can still claim the full length of the song */
+  longBlocked(upcoming, prep = this.prepared) {
+    const next = prep?.loadId === this.loadId && prep.track === upcoming ? prep : null;
+    return !!(this.deck?.snipped || next?.stream?.snipped || this.prerollOf(upcoming, prep)?.deck?.snipped);
+  }
+
+  /** How long the next song really is, in seconds: its metadata, or the loaded audio's own duration when that is shorter (a preview) */
+  incomingLength(upcoming, prep = this.prepared) {
+    const meta = (upcoming.duration || 0) / 1000;
+    const real = this.prerollOf(upcoming, prep)?.deck?.audio?.duration;
+    return real > 0 && isFinite(real) ? (meta > 0 ? Math.min(meta, real) : real) : meta;
+  }
+
+  /** automix.js longBlendFits with everything the player knows now (`onlyBars`: judge a blend of exactly that many bars) */
+  longFit({ grid, upcoming, choice, rate, genreStyle, onlyBars = null, prep = this.prepared }) {
+    if (!grid || !upcoming) return { ok: false, why: 'no beat' };
+    if (this.longBlocked(upcoming, prep)) return { ok: false, why: 'preview' };
+    const gridIn = this.incomingGrid(upcoming, prep);
+    const entry = mixmemory.get(upcoming.id, tempoOptions(upcoming));
+    const cueIn = cues.transitionFor(this.current.id, upcoming.id, this.crossfadeSeconds()).in || 0;
+    return longBlendFits({ grid, gridIn, relation: this.keyRelationTo(upcoming), genreStyle, rate, base: choice.base?.length ?? 1, onlyBars,
+      incoming: { downbeat: gridIn?.downbeat, drop: entry?.drop?.time, duration: this.incomingLength(upcoming, prep),
+        startFor: span => this.autoStartAt(upcoming, cueIn, span) } });
+  }
+
+  /**
+   * A blend longer than the usual 24 s for a pair that fits well (automix.js longBlendFits): { at, span, bars, reason } or null.
+   * `choice` is the learned try for this genre and tempo: its learned length (base) says whether this listener likes short blends here.
+   */
+  planLongBlend({ audio, dur, rate, grid, upcoming, choice, known, genreStyle }) {
+    if (!grid || !upcoming) return null;
+    const fit = this.longFit({ grid, upcoming, choice, rate, genreStyle });
+    if (!fit.ok) return null;
+    const plan = longPhraseMix({ grid, dur, now: audio.currentTime, rate, outroStart: known.outroStart, askBars: fit.askBars, factor: choice.params.length });
+    if (!plan || !(plan.span > MAX_MIX_SECONDS * rate + 1e-6)) return null;
+    // the incoming song is judged again on the blend that was really found (it may be shorter than the ask)
+    return this.longFit({ grid, upcoming, choice, rate, genreStyle, onlyBars: plan.bars }).ok ? { ...plan, reason: `keys and tempos match: ${plan.bars}-bar blend` } : null;
+  }
+
+  /**
+   * A planned longer blend, checked again with what is known now (the next song's tempo heard while pre-playing, a preview,
+   * its real length and start). When it no longer qualifies the whole usual plan is restored: its launch time, the next
+   * song's start position and the vocal handling. True when the longer blend still stands.
+   */
+  revalidateLong(plan, { audio, prep = this.prepared } = {}) {
+    if (!plan?.long) return false;
+    const upcoming = (prep?.loadId === this.loadId && prep.track) || this.queue[this.index + 1];
+    const rate = audio.playbackRate || 1;
+    // the plan's own length against the ceiling at the speed now playing (a slower speed stretches a planned blend)
+    const fit = upcoming && plan.span / rate > LONG_MIX_SECONDS + 1e-6 ? { ok: false, why: 'speed' } : upcoming ? this.longFit({ grid: plan.grid, upcoming, choice: plan.choice, rate, onlyBars: plan.bars, prep,
+      genreStyle: this.genreChoice(upcoming, { grid: plan.grid }).style }) : { ok: false, why: 'no next song' };
+    if (fit.ok) return true;
+    this.restoreUsualPlan(plan, { prep, upcoming, why: fit.why });
+    return false;
+  }
+
+  /** The next song's start position was worked out for another plan: work it out again for the plan as it stands (and move a pre-played deck there) */
+  restageIncoming(upcoming, prep = this.prepared) {
+    const pre = this.prerollOf(upcoming, prep);
+    if (!pre || pre.candidate || pre.drop) return;
+    const transition = cues.transitionFor(this.current.id, upcoming.id, this.crossfadeSeconds());
+    pre.startAt = this.autoStartAt(upcoming, transition.in || 0);
+    if (pre.done && pre.deck.track === pre.track && pre.staged != null) pre.deck.audio.currentTime = this.clampStart(pre.deck.audio, pre.staged = pre.startAt);
+  }
+
+  /** Put the usual (not longer) blend back into a plan that was made long, as if it had never been: timing, ending, vocals, and where the next song starts */
+  restoreUsualPlan(plan, { prep = this.prepared, upcoming = null, why = '' } = {}) {
+    const u = plan.long?.usual;
+    if (!u) return plan;
+    // an ordinary plan made early only for the sake of the longer blend is made again when its own time comes (planMix)
+    Object.assign(plan, { span: u.span, at: u.at, bars: u.bars, base: u.base, ending: u.ending, vocals: u.vocals, long: null, earlyUsual: !!plan.long.early,
+      choice: plan.choice.long ? { ...plan.choice, long: false } : plan.choice });
+    if (upcoming && plan === this.mixPlan) this.restageIncoming(upcoming, prep);
+    this.logMix('plan', `A longer blend no longer fits${why ? ' (' + why + ')' : ''}: the usual blend`);
+    return plan;
   }
 
   /** What a song's remembered singing says, plus what this play (or pre-playing) has heard of it since: a stored summary or null (vocals.js) */
@@ -1249,6 +1384,15 @@ class Player extends Emitter {
     Object.assign(plan, { span: moved.span, at: moved.at, bars: moved.bars,
       vocals: vocal && (vocal.span ? { shift: vocal.shift } : { hold: vocal.hold }) });
     if (vocal && !was) this.logVocals(vocal, rate);
+    if (plan.long) {
+      // the usual plan kept beside a longer blend gets the same new knowledge
+      const u = plan.long.usual;
+      const uv = this.vocalClash({ dur, rate, grid: plan.grid, upcoming, stretch: plan.choice.params.stretch, ...u.base });
+      const um = uv?.span ? uv : u.base;
+      Object.assign(u, { span: um.span, at: um.at, bars: um.bars, vocals: uv && (uv.span ? { shift: uv.shift } : { hold: uv.hold }) });
+      // vocal handling may have cut the blend down to the usual length: it is no longer a longer blend
+      if (plan.span <= MAX_MIX_SECONDS * rate + 1e-6) Object.assign(plan, { long: null, choice: plan.choice.long ? { ...plan.choice, long: false } : plan.choice });
+    }
     return plan;
   }
 
@@ -1857,6 +2001,9 @@ class Player extends Emitter {
     // where the next song comes in and how long the overlap lasts (0 = a clean cut)
     const transition = cues.transitionFor(this.current.id, prep.track.id, this.crossfadeSeconds());
     const plan = prep.auto && !transition.custom && this.mixPlan && this.mixPlan.loadId === this.loadId ? this.mixPlan : null;
+    // a longer blend that does not qualify any more: the usual plan stands in whole (checkCrossfade has usually settled this earlier;
+    // launching late, the span and the next song's start position still agree with each other)
+    if (plan?.long) this.revalidateLong(plan, { audio, prep });
     const wantsDrop = prep.auto && this.dropWanted(transition);
     const plannedGrid = wantsDrop || this.labActive() ? this.mixPlan?.grid || this.outgoingGrid(audio, audio.duration) : null; // Lab cuts count bars on it too
     const liveGrid = prep.auto && plannedGrid ? this.beats.grid(audio, 20, plannedGrid.bpm) : null;
@@ -1881,7 +2028,7 @@ class Player extends Emitter {
     if (!dropcut && pre && (pre.candidate || pre.drop)) pre.startAt = plan ? this.autoStartAt(prep.track, transition.in || 0) : Math.max(0, transition.in || 0);
     // a double drop: the incoming song starts a build before its drop, which then lands on the outgoing song's drop
     const dd = selected.doubleDrop && plan?.doubleDrop?.trackId === prep.track.id ? plan.doubleDrop : null;
-    const startAt = dd ? dd.startAt : dropcut ? selected.drop.time - seconds * rate * selected.match.ratio :
+    let startAt = dd ? dd.startAt : dropcut ? selected.drop.time - seconds * rate * selected.match.ratio :
       pre ? pre.startAt : plan ? this.autoStartAt(prep.track, transition.in || 0) : Math.max(0, transition.in || 0);
     let choice = plan ? plan.choice : dropcut ? mixlearn.choose(mixlearn.bucketFor(selected.match.gridOut.bpm, this.mixFamily(this.current))) : null;
     let match = null;
@@ -1905,10 +2052,25 @@ class Player extends Emitter {
       if (choice && mixlearn.parseBucket(choice.bucket)?.tempo === 'nobeat' && match) choice = Object.assign({}, choice, { bucket: mixlearn.rebucket(choice.bucket, match.gridOut.bpm) });
     }
     if (dropcut) match = selected.match;
+    // A longer blend was planned from what was known earlier. A genre style, a drop cut or Lab DJ blend, or a real beat-match
+    // that is not a close same-time one: the usual plan applies, whole (its span, the next song's start, its vocal handling).
+    let longBlend = !dropcut && !selected.lab && !!plan?.long;
+    if (plan?.long && (!longBlend || selected.genre || selected.style !== 'blend' || !match?.bars || Math.abs(match.ratio - 1) > LONG_MIX_STRETCH)) {
+      this.restoreUsualPlan(plan, { prep, upcoming: prep.track, why: 'the tempos did not match closely enough' });
+      longBlend = false;
+      if (!dropcut) {
+        seconds = plan.span ? Math.max(0.5, Math.min(plan.span / rate, left)) : seconds;
+        if (!dd) startAt = pre ? pre.startAt : this.autoStartAt(prep.track, transition.in || 0);
+      }
+    }
+    if (choice?.long && !longBlend) choice = { ...choice, long: false };
     // a loop or an echo-out planned for a song with no outro: only when the next song is beat-matched and the deck can do it
     const ending = !dropcut && !selected.lab && ['loop', 'echo-out'].includes(plan?.ending?.kind) ? this.confirmEnding(plan.ending, { outgoing, match, pre }) : null;
     // a loop makes the blend longer than what is left of the song: the repeats fill the difference
     if (ending?.kind === 'loop') seconds = ending.plan.span / rate;
+    // long only if the blend that really runs (after launch-time clipping) is past the usual cap
+    if (longBlend && !(seconds > MAX_MIX_SECONDS + 1e-6)) longBlend = false;
+    if (choice?.long && !longBlend) choice = { ...choice, long: false };
     if (choice) choice = { ...choice, style: selected.learn || selected.style };
     // thumbs on a Lab DJ transition score its recipe (lab.js) instead of training the blend settings
     if (choice && selected.lab) choice = { ...choice, lab: { recipeId: selected.lab.recipe.id } };
@@ -1930,7 +2092,8 @@ class Player extends Emitter {
     const bar = grid ? 4 * grid.period / rate : 0;
     // clashing keys (Lab DJ blends keep their recipe): hand the bass and mids over in a shorter window, with the full EQ move
     const clashing = bass && !selected.lab && prep.auto ? this.keyClashTo(prep.track, from) : null;
-    const bassWidth = (bar ? Math.min(0.25, Math.max(0.06, bar / seconds)) : 0.2) * (clashing ? 0.6 : 1);
+    // the bass swap lasts one bar: on a longer blend that is a smaller share of the mix (a floor of 0.06 would stretch it past a bar)
+    const bassWidth = (bar ? Math.min(0.25, Math.max(longBlend ? 0.025 : 0.06, bar / seconds)) : 0.2) * (clashing ? 0.6 : 1);
     // a Lab DJ blend keeps the incoming sub out until its recipe's handover point, not the middle
     const labBlend = bass && selected.style === 'blend' && selected.lab ? selected.lab : null;
     // a double drop keeps the outgoing bass through the shared bars and cuts only the incoming sub until it swaps
@@ -1990,7 +2153,7 @@ class Player extends Emitter {
       fading.looper.start();
     }
     if (selected.lab) this.logMix('plan', `${selected.lab.line}, into ${quote(track)}${startAt > 0 ? ', from ' + mmss(startAt) : ''}`);
-    else this.logMix(dropcut ? 'plan' : 'mix', `${dropcut ? (selected.genre === 'quickcut' ? 'Planning a quick cut…' : 'Planning a drop cut…') : selected.genre === 'doubledrop' ? 'Double drop into' : selected.genre === 'filterfade' ? 'Filter fade into' : 'Smooth blend into'} ${quote(track)}${selected.reason ? ': ' + selected.reason : ''}${match && !dropcut ? (match.bars ? ', beats matched to the bar' : ', beats matched') : ''}${clashing ? `, keys clash (${clashing.from} → ${clashing.to}): tighter bass and mid hand-over` : ''}${ending ? ', ' + ending.reason : ''}${plan?.vocals?.hold && !selected.lab ? ', incoming mids held down for the outgoing vocals' : ''}${startAt > 0 ? ', from ' + mmss(startAt) : ''}`);
+    else this.logMix(dropcut ? 'plan' : 'mix', `${dropcut ? (selected.genre === 'quickcut' ? 'Planning a quick cut…' : 'Planning a drop cut…') : selected.genre === 'doubledrop' ? 'Double drop into' : selected.genre === 'filterfade' ? 'Filter fade into' : 'Smooth blend into'} ${quote(track)}${selected.reason ? ': ' + selected.reason : ''}${match && !dropcut ? (match.bars ? ', beats matched to the bar' : ', beats matched') : ''}${longBlend && plan?.long ? `, ${plan.long.reason}` : ''}${clashing ? `, keys clash (${clashing.from} → ${clashing.to}): tighter bass and mid hand-over` : ''}${ending ? ', ' + ending.reason : ''}${plan?.vocals?.hold && !selected.lab ? ', incoming mids held down for the outgoing vocals' : ''}${startAt > 0 ? ', from ' + mmss(startAt) : ''}`);
     // the fade starts once the new song is really playing, so no silence in the middle of it
     fading.fallback = setTimeout(() => {
       if (this.fading !== fading) return;
@@ -2040,6 +2203,8 @@ class Player extends Emitter {
       // seconds stays the length of the whole fade, so a later pause still reads progress as a fraction of it
       f.seconds = left / Math.max(0.02, 1 - f.progress);
     }
+    // a blend clipped by the delay is long only if what is left is still past the usual cap (decides how a rating counts)
+    if (this.mixOutcome?.choice?.long && !(f.seconds > MAX_MIX_SECONDS + 1e-6)) this.mixOutcome.choice = { ...this.mixOutcome.choice, long: false };
     f.delayed = false;
     f.heldAt = f.restoredAt = null;
     if (!f.announced) { f.announced = true; this.emit('transition', { phase: 'start', from: f.from, to: f.to }); }
