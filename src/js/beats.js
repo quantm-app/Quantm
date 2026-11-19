@@ -1,16 +1,38 @@
 /** Frames per second of the resampled energy envelope. */
 export const FRAME_RATE = 100;
 
+// Genres whose kick/snare pattern often reads as a half-time groove at half their real tempo.
+// Plain names may come from a title; words that are also ordinary English only count in genre/tags.
+const DNB_NAME = /\bd\s*(?:'\s*n\s*'|n|&|\/)\s*b\b|drum\s*['’]?\s*(?:and|&|n|\/)?\s*['’]?\s*bass|jungle/i;
+const DNB_STYLE = /neuro\s*funk|liquid\s*(?:funk|dnb|drum)|jump\s*up|techstep|darkstep|ragga\s*jungle/i;
+
 /** Metadata chooses a tempo octave, never a tempo without audio evidence. */
 export function tempoOptions(track, bpm = null) {
-  const text = [track?.genre, track?.title, track?.tag_list, ...(track?.tags || [])].join(' ');
-  const preferred = /\bd\s*'?n'?\s*b\b|drum\s*(?:and|&|n|\/)?\s*bass|jungle/i.test(text) ? [160, 190] :
-    /hardstyle|hardcore/i.test(text) ? [140, 200] :
-      /dubstep|ridd?im|riddm/i.test(text) ? [130, 160] :
-        /house|techno|trance|disco|\bedm\b/i.test(text) ? [110, 160] : null;
-  const explicit = track?.bpm || Number(text.match(/\b(\d{2,3}(?:\.\d+)?)\s*bpm\b/i)?.[1]);
-  // Audio memory resolves the octave even when service metadata says half-time.
-  const reference = bpm > 0 ? bpm : explicit >= 40 && explicit <= 250 ? explicit : null;
+  const meta = [track?.genre, track?.tag_list, ...(track?.tags || [])].join(' ');
+  const title = String(track?.title || '');
+  const text = meta + ' ' + title;
+  const preferred = DNB_NAME.test(text) || DNB_STYLE.test(meta) ? [160, 190] :
+    /breakcore/i.test(meta) ? [160, 200] :
+      /footwork|\bjuke\b/i.test(meta) ? [150, 170] :
+        /hardstyle|hardcore/i.test(text) ? [140, 200] :
+          /dubstep|ridd?im|riddm/i.test(text) ? [130, 160] :
+            /house|techno|trance|disco|\bedm\b/i.test(text) ? [110, 160] : null;
+  // A tempo the uploader wrote in the title is deliberate: "174 bpm" always, a bare "[174]" or "(174)"
+  // only when the genre says that number is a tempo (otherwise it is a track number, year or set length).
+  const bare = Number(title.match(/[[(]\s*(\d{2,3}(?:\.\d+)?)\s*[\])]/)?.[1]);
+  const spoken = Number(text.match(/\b(\d{2,3}(?:\.\d+)?)\s*bpm\b/i)?.[1]);
+  const written = spoken || (preferred && bare >= preferred[0] - 0.5 && bare <= preferred[1] + 0.5 ? bare : 0);
+  const titled = written >= 60 && written <= 220 ? written : null;
+  const explicit = track?.bpm || titled;
+  // Audio memory resolves the octave even when service metadata says half-time...
+  let reference = bpm > 0 ? bpm : explicit >= 40 && explicit <= 250 ? explicit : null;
+  // ...and a tempo written in the title settles which octave the measured reading belongs to. The measured
+  // tempo is doubled or halved toward it, never replaced by it (87.4 under "[174]" is 174.8).
+  if (titled && bpm > 0) {
+    const ratio = bpm / titled;
+    if (Math.abs(ratio - 2) < 0.16) reference = bpm / 2;
+    else if (Math.abs(ratio - 0.5) < 0.04) reference = bpm * 2;
+  }
   const options = preferred ? { preferred, maxBpm: 200 } : {};
   if (reference > 0) options.bpm = orientGrid({ period: 60 / reference, offset: 0 }, options).bpm;
   return options;

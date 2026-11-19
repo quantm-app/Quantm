@@ -382,3 +382,18 @@ test('a remembered tempo keeps its own weak confidence and never produces NaN in
   const cost = blendCost(weak, features({ id: 4, duration: 200000 }, { memory: { bpm: 130, confidence: 0.9 } }));
   assert.ok(Number.isFinite(cost.cost));
 });
+
+test('queue features fold a half-time drum and bass reading to its real tempo, and leave hip-hop alone', () => {
+  const dnb = { id: 'ray', title: 'Ray Keith (Aries remix)', genre: 'Drum & Bass' };
+  close(features(dnb, { memory: { bpm: 87.2, confidence: 0.8 } }).bpm, 174.4, 1e-9);
+  close(features({ ...dnb, bpm: 87 }).bpm, 174, 1e-9);
+  close(features({ id: 'h', genre: 'Hip-hop' }, { memory: { bpm: 88, confidence: 0.8 } }).bpm, 88, 1e-9);
+  close(features({ id: 'd', genre: 'Dubstep' }, { memory: { bpm: 140, confidence: 0.8 } }).bpm, 140, 1e-9);
+});
+
+test('queue features fold the measured tempo toward a title tempo instead of replacing it', () => {
+  close(features({ title: 'Song [174]', genre: 'Drum & Bass' }, { memory: { bpm: 87.4, confidence: 0.9 } }).bpm, 174.8, 1e-9);
+  close(features({ title: 'Song [174]', genre: 'Drum & Bass', bpm: 87 }, { memory: { bpm: 87.4, confidence: 0.9 } }).bpm, 174.8, 1e-9);
+  close(features({ title: 'Session (63)', genre: 'Electronic' }, { memory: { bpm: 125, confidence: 0.9 } }).bpm, 125, 1e-9);
+  close(features({ title: 'Jump Up', genre: 'Pop' }, { memory: { bpm: 88, confidence: 0.9 } }).bpm, 88, 1e-9);
+});

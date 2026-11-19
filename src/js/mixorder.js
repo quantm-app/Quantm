@@ -1,4 +1,5 @@
 import { compatibility, camelot } from './keys.js';
+import { tempoOptions } from './beats.js';
 
 const clamp = (value, low = 0, high = 1) => Math.max(low, Math.min(high, value));
 const positive = value => Number.isFinite(value) && value > 0;
@@ -100,6 +101,8 @@ export function features(track, { memory = null, waveform = null } = {}) {
       bpmConfidence = text ? 0.7 : estimate.confidence * 0.6;
     }
   }
+  // Genre and title say which octave a half-time-looking reading belongs to (drum & bass at 87 is 174).
+  if (positive(bpm)) bpm = tempoOptions(track, bpm).bpm || bpm;
   const result = { id: track?.id, bpm, bpmSource, bpmConfidence, genre: normalize(track?.genre),
     tags: parseTags(track?.tag_list), energy: energyShape(waveform) };
   // where the beat starts and stops, once the song has been heard (mixmemory.js): what a blend has to work with

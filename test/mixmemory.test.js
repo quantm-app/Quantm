@@ -395,3 +395,17 @@ test('a writer rereads storage first, so a stale cache cannot delete another win
   assert.ok(get('theirs') && get('third'));
   reset();
 });
+
+test('a song stored at half tempo is corrected when read with drum and bass metadata', () => {
+  reset();
+  const half = { bpm: 87.4, period: 60 / 87.4, offset: 0.2, downbeat: 32, confidence: 0.8 };
+  learn('ray-half', { grid: half });
+  close(get('ray-half').bpm, 87.4, 0.02, 'without metadata the stored value is left alone');
+  const opts = tempoOptions({ title: 'Ray Keith (Aries remix)', genre: 'Drum & Bass' }, get('ray-half').bpm);
+  close(get('ray-half', opts).bpm, 174.8, 0.02);
+  assert.equal(get('ray-half', opts).offset, 32);
+  const titled = tempoOptions({ title: 'Ray Keith (Aries remix) [174]', tag_list: 'drum & bass' }, get('ray-half').bpm);
+  close(get('ray-half', titled).bpm, 174.8, 0.02, 'the title tempo corrects it too');
+  const hip = tempoOptions({ genre: 'Hip-hop' });
+  close(get('ray-half', hip).bpm, 87.4, 0.02, 'hip-hop stays half-time');
+});

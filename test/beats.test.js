@@ -261,3 +261,60 @@ test('audio memory takes octave precedence over half-time service BPM metadata',
   assert.equal(grid.offset, 32);
   assert.equal(tempoOptions({ bpm: 87.3 }).bpm, 87.3, 'metadata remains useful without audio memory');
 });
+
+test('drum and bass and jungle metadata in any common spelling doubles a half-time 87 BPM reading', () => {
+  const fast = ["Drum 'n' Bass", 'Drum&Bass', 'D&B', "d'n'b", 'Jungle', 'Liquid Funk', 'Neurofunk', 'Drum & Bass', 'dnb'];
+  for (const genre of fast) {
+    const opts = tempoOptions({ title: 'Ray Keith (Aries remix)', genre }, 87.2);
+    close(opts.bpm, 174.4, 1e-9);
+    close(orientGrid({ bpm: 87.2, period: 60 / 87.2, offset: 0.3 }, opts).bpm, 174.4, 1e-9);
+  }
+  // Tags work when the genre field is generic.
+  close(tempoOptions({ title: 'Ray Keith (Aries remix)', genre: 'Electronic', tag_list: 'jungle "old skool"' }, 87.2).bpm, 174.4, 1e-9);
+});
+
+test('a tempo written in the title picks the octave of a measured half-time reading', () => {
+  const dnb = { genre: 'Electronic', tag_list: 'drum & bass' };
+  close(tempoOptions({ ...dnb, title: 'Ray Keith (Aries remix) [174]' }, 87).bpm, 174, 1e-9);
+  close(tempoOptions({ ...dnb, title: 'Ray Keith (Aries remix) (174)' }).bpm, 174, 1e-9);
+  close(tempoOptions({ title: 'Ray Keith (Aries remix) [174 BPM]' }, 87).bpm, 174, 1e-9);
+  close(tempoOptions({ title: 'Ray Keith - 174 BPM' }, 87).bpm, 174, 1e-9);
+  assert.equal(tempoOptions({ title: 'Live (2024)' }).bpm, undefined, 'a year is not a tempo');
+});
+
+test('real half-time music keeps its tempo', () => {
+  close(tempoOptions({ genre: 'Hip-hop & Rap', title: 'Boom bap' }, 88).bpm, 88, 1e-9);
+  close(tempoOptions({ genre: 'Trap' }, 70).bpm, 70, 1e-9);
+  close(tempoOptions({ genre: 'Dubstep' }, 140).bpm, 140, 1e-9);
+  close(tempoOptions({ genre: 'Dubstep' }, 70).bpm, 140, 1e-9, 'a half reading of dubstep is still folded up');
+  close(orientGrid({ bpm: 140, period: 60 / 140, offset: 0 }, tempoOptions({ genre: 'Dubstep' })).bpm, 140, 1e-9);
+  assert.equal(tempoOptions({ genre: 'Hip-hop' }).bpm, undefined);
+});
+
+test('ambiguous title words do not change the genre', () => {
+  assert.equal(tempoOptions({ genre: 'Pop', title: 'Jump Up' }, 88).bpm, 88);
+  assert.equal(tempoOptions({ genre: 'Hip-hop', title: 'Footwork' }, 80).bpm, 80);
+  assert.equal(tempoOptions({ genre: 'Hip-hop', title: 'Juke Joint' }, 80).bpm, 80);
+  assert.equal(tempoOptions({ genre: 'Pop', title: 'Liquid Funk Breakcore' }, 88).bpm, 88);
+  assert.equal(tempoOptions({ genre: 'Pop', title: 'Neurofunk Techstep Darkstep' }, 88).bpm, 88);
+  close(tempoOptions({ genre: 'Pop', tag_list: 'jump up', title: 'x' }, 88).bpm, 176, 1e-9);
+  close(tempoOptions({ genre: 'Footwork', title: 'x' }, 80).bpm, 160, 1e-9);
+  close(tempoOptions({ genre: 'Pop', title: 'Pure Jungle Mix' }, 87).bpm, 174, 1e-9);
+});
+
+test('a bare bracketed number is a tempo only when the genre expects that tempo', () => {
+  assert.equal(tempoOptions({ genre: 'Pop', title: 'Track [088]' }, 176).bpm, 176);
+  assert.equal(tempoOptions({ genre: 'Electronic', title: 'Session (63)' }, 125).bpm, 125);
+  assert.equal(tempoOptions({ genre: 'Drum & Bass', title: 'Track [88]' }, 176).bpm, 176, 'outside the genre window');
+  close(tempoOptions({ genre: 'Pop', title: 'Track [88 bpm]' }, 176).bpm, 88, 1e-9, 'bpm text always counts');
+});
+
+test('the SoundCloud bpm field does not stop a title tempo from correcting a measured reading', () => {
+  close(tempoOptions({ genre: 'Drum & Bass', title: 'Song [174]', bpm: 87 }, 87).bpm, 174, 1e-9);
+  close(tempoOptions({ genre: 'Pop', title: 'Song 174 bpm', bpm: 87 }, 87).bpm, 174, 1e-9);
+});
+
+test('a title tempo doubles or halves the measured tempo instead of replacing it', () => {
+  close(tempoOptions({ genre: 'Drum & Bass', title: 'Song [174]' }, 87.4).bpm, 174.8, 1e-9);
+  close(tempoOptions({ title: 'Song 87 bpm' }, 174.8).bpm, 87.4, 1e-9);
+});
