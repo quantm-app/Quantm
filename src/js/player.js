@@ -2093,13 +2093,17 @@ class Player extends Emitter {
     // clashing keys (Lab DJ blends keep their recipe): hand the bass and mids over in a shorter window, with the full EQ move
     const clashing = bass && !selected.lab && prep.auto ? this.keyClashTo(prep.track, from) : null;
     // the bass swap lasts one bar: on a longer blend that is a smaller share of the mix (a floor of 0.06 would stretch it past a bar)
-    const bassWidth = (bar ? Math.min(0.25, Math.max(longBlend ? 0.025 : 0.06, bar / seconds)) : 0.2) * (clashing ? 0.6 : 1);
+    let bassWidth = (bar ? Math.min(0.25, Math.max(longBlend ? 0.025 : 0.06, bar / seconds)) : 0.2) * (clashing ? 0.6 : 1);
     // a Lab DJ blend keeps the incoming sub out until its recipe's handover point, not the middle
     const labBlend = bass && selected.style === 'blend' && selected.lab ? selected.lab : null;
     // a double drop keeps the outgoing bass through the shared bars and cuts only the incoming sub until it swaps
     const ddBlend = bass && dd ? dd : null;
+    // an ordinary blend swaps the bass on a beat: a crossover of about one beat (never wider than the swap window above), snapped to a bar line in beginFade
+    const beatSwap = bass && !labBlend && !ddBlend && !!bar;
+    if (beatSwap) bassWidth = Math.min(bassWidth, bar / 4 / seconds * (clashing ? 0.6 : 1));
     const fading = this.fading = { from, to: track, outgoing, incoming, seconds, bass, bassWidth, shapeIn: null, shapeOut: null,
-      bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner } : ddBlend && { center: ddBlend.center, corner: 90 },
+      bassOpts: labBlend ? { center: labBlend.center, corner: labBlend.corner, keepBoth: true } : ddBlend && { center: ddBlend.center, corner: 90, keepBoth: true },
+      swapGrid: beatSwap && ending?.kind !== 'loop' ? grid : null, swapRate: rate,
       genre: selected.genre || null, filter: !!selected.filter,
       progress: 0, startedAt: null, timer: null, fallback: null, style: selected.style, reason: selected.reason,
       variant: ending?.kind === 'echo-out' ? 'echo-out' : null, ending, echoGrid: ending?.kind === 'echo-out' ? match.gridOut : null, looper: null,
@@ -2213,6 +2217,7 @@ class Player extends Emitter {
     norm.fadeDeck(f.incoming.audio, true, left, f.progress, f.shapeIn);
     norm.fadeDeck(f.outgoing.audio, false, left, f.progress, f.shapeOut);
     if (f.bass) {
+      this.snapBassSwap(f);
       norm.swapBass(f.incoming.audio, true, left, f.progress, f.bassWidth, f.bassOpts);
       norm.swapBass(f.outgoing.audio, false, left, f.progress, f.bassWidth, f.bassOpts);
     }
@@ -2224,6 +2229,34 @@ class Player extends Emitter {
     clearTimeout(f.timer);
     f.timer = setTimeout(() => this.finishFade(f), left * 1000 + 100);
     this.watchIncoming(f);
+  }
+
+  /**
+   * Put the bass hand-over of an ordinary blend on a bar line of the outgoing song's grid (on a beat line when only the beats are
+   * known), so the bass changes hands on the beat. It moves the swap by under half a bar and only when the whole crossover still lies
+   * ahead; with no reliable grid the swap stays at the middle of the blend.
+   */
+  snapBassSwap(f) {
+    const g = f.swapGrid, out = f.outgoing.audio;
+    const held = f.bassOpts?.bassCenter;
+    if (!g || !(g.period > 0) || (g.confidence != null && g.confidence < 0.6)) { if (f.bassOpts) delete f.bassOpts.bassCenter; return; }
+    // a swap that has started (a resumed blend) stays where it is
+    if (held != null && held - f.bassWidth / 2 < f.progress) return;
+    const bars = g.phrase && Number.isFinite(g.downbeat);
+    const origin = bars ? g.downbeat : g.offset;
+    if (!Number.isFinite(origin) || !Number.isFinite(out.currentTime)) return;
+    const step = (bars ? 4 : 1) * g.period, rate = out.playbackRate || f.swapRate || 1;
+    // snap around the blend's own handover (a Producer curve or pair setting may move it from the middle)
+    const base = f.bassOpts?.center ?? 0.5;
+    const at = out.currentTime + (base - f.progress) * f.seconds * rate;
+    const snapped = origin + Math.round((at - origin) / step) * step;
+    const center = base + (snapped - at) / rate / f.seconds;
+    // on a short blend a bar is a big share of it: a snap that moves the bass more than 10% of the blend would split it from the volume and mid handover
+    if (Math.abs(center - base) > 0.1 || !(center - f.bassWidth / 2 >= f.progress) || !(center + f.bassWidth / 2 <= 1)) {
+      if (held == null && f.bassOpts) delete f.bassOpts.bassCenter;
+      return;
+    }
+    f.bassOpts = { ...f.bassOpts, bassCenter: center };
   }
 
   /** The outgoing song has no audio left to carry a blend */
@@ -2553,20 +2586,14 @@ class Player extends Emitter {
     if (o && o.trackId === f.to.id && !o.mixEnd) {
       o.mixEnd = performance.now();
       o.position = f.incoming.audio.currentTime;
-      // the listener kept it once about 20 s more of the song has really played (checked every 10 s;
+      // the thumbs window closes once about 20 s more of the song has really played (checked every 10 s;
       // a pause or stall just waits, and it gives up after 5 minutes)
       let checks = 0;
       const check = () => {
         if (this.mixOutcome !== o) return;
         if (!this.current || this.current.id !== o.trackId) { this.mixOutcome = null; return; }
-        if (this.audio.currentTime - o.position >= 20) {
-          this.mixOutcome = null;
-          this.recordPair(o, 'good');
-          if (o.choice.lab) return; // Lab DJ recipes only learn from thumbs
-          mixlearn.record(o.choice, 'good');
-          this.logMix('good', `You kept ${quote(this.current)} after a ${styleLabel(o.choice.style)}: learning for ${mixlearn.describeBucket(o.choice.bucket)}`);
-          return;
-        }
+        // listening on is not a rating: it only closes the thumbs window. Mix learning and pair history come from explicit thumbs (rateMix)
+        if (this.audio.currentTime - o.position >= 20) { this.mixOutcome = null; return; }
         if (++checks > 30) { this.mixOutcome = null; return; }
         o.timer = setTimeout(check, 10000);
       };

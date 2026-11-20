@@ -329,7 +329,9 @@ test('the blend passes the learned DJ-blend amount to the mid and high EQ, and p
   assert.deepEqual(f.shapeIn, { dj: 0.6 });
   assert.deepEqual(calls.filter(c => c[0] === 'hold').map(c => c.at(-1)), [{ eq: 0.6 }, { eq: 0.6 }], 'both decks start the blend at its first moment');
   incoming.audio.dispatchEvent({ type: 'playing' });
-  assert.deepEqual(calls.filter(c => c[0] === 'swap').map(c => c.at(-1)), [{ eq: 0.6 }, { eq: 0.6 }]);
+  // once running, the bass hand-over is snapped to a bar line (here the blend starts on one, so it stays at the middle)
+  assert.deepEqual(calls.filter(c => c[0] === 'swap').map(c => c.at(-1).eq), [0.6, 0.6]);
+  assert.deepEqual(calls.filter(c => c[0] === 'swap').map(c => Math.round(c.at(-1).bassCenter * 1000) / 1000), [0.5, 0.5]);
   // paused half way: both decks hold their EQ at that progress
   p.normalizer.ctx.currentTime += f.seconds / 2;
   p.holdFade();
@@ -337,7 +339,7 @@ test('the blend passes the learned DJ-blend amount to the mid and high EQ, and p
   // the call is ['hold', audio, fadeIn, progress, width, opts]
   assert.ok(f.progress > 0.45 && f.progress < 0.55);
   assert.deepEqual(held.map(c => c[3]), [f.progress, f.progress]);
-  assert.deepEqual(held.map(c => c.at(-1)), [{ eq: 0.6 }, { eq: 0.6 }]);
+  assert.deepEqual(held.map(c => c.at(-1).eq), [0.6, 0.6]);
   // skipped mid-mix: both decks go back to flat
   p.cutFade();
   assert.equal(p.fading, null);

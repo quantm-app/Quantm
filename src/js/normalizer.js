@@ -29,6 +29,7 @@ const CACHE_LIMIT = 3000;
 
 const FULL_FFT = 8192;       // the whole-signal analyser's window: 5 Hz bins, fine enough to tell bass notes apart
 const LEVEL_SAMPLES = 512;   // ...of which the loudness reading uses the newest this many
+const BASS_CURVE_MAX = 4096; // most samples a bass swap curve may use
 const CURVE_POINTS = 96;     // resolution of the equal-power crossfade curves
 // A value curve starts this far after the parameter's anchor value. Chromium moves a setValueAtTime made "now" up to its
 // own (newer) clock, and throws NotSupportedError if a curve that started earlier would then overlap it.
@@ -61,10 +62,18 @@ export const fadeLevel = (fadeIn, t, shape) => {
   const dj = fadeIn ? Math.sin(smooth(t / (shape.inEnd ?? c)) * Math.PI / 2) : Math.cos(smooth((t - c) / (1 - c)) * Math.PI / 2);
   return plain + (dj - plain) * amount;
 };
-/** Bass swap at t (0..1): only one song's bass plays at a time, handing over around `center` (the middle) over `width` of the mix */
-const bassLevel = (fadeIn, t, width = 0.2, center = 0.5) => {
+/**
+ * Bass swap at t (0..1): only one song's bass plays at a time, handing over around `center` (the middle) over `width` of the mix.
+ * The hand-over is a short crossover computed in linear power (the two gains' squares sum to 1), then turned into shelf dB, so two
+ * strong basses never both sit deeply cut (the old straight dB slide left both at -13 dB, a trough of 7 to 10 dB). Before and after it
+ * one deck has full bass and the other has it killed. keepBoth (a double drop or Lab recipe) keeps the old dB slide, where both stay partly in.
+ */
+export const bassLevel = (fadeIn, t, width = 0.2, center = 0.5, keepBoth = false) => {
   const swap = smooth((t - (center - width / 2)) / width);
-  return BASS_KILL * (fadeIn ? 1 - swap : swap);
+  if (keepBoth) return BASS_KILL * (fadeIn ? 1 - swap : swap);
+  const angle = swap * Math.PI / 2;
+  const gain = fadeIn ? Math.sin(angle) : Math.cos(angle);
+  return Math.max(BASS_KILL, 20 * Math.log10(Math.max(gain, 1e-6)));
 };
 
 /**
@@ -284,6 +293,7 @@ export class Normalizer {
    * Auto mix bass swap from `from` (0..1 of the whole mix) to the end over `seconds`. The mid and high
    * bands follow on the same clock (eqLevels), so one call shapes all three EQ bands of the deck.
    * opts (Lab DJ blends): center (where it hands over, default 0.5), corner (shelf Hz, default 220: 90 cuts only the sub)
+   * opts.bassCenter: where the bass alone hands over (default: center); Auto mix snaps it to a bar line. opts.keepBoth: the old dB slide that keeps both partly in (set by a double drop or Lab recipe; a custom `center` alone does not turn it on)
    * opts.eq: how DJ-like the mids and highs move, 0..1 (see eqLevels; missing = they stay flat)
    * opts.midHold: { until, depth } holds the incoming mids down longer, while the outgoing vocals finish (see eqLevels)
    */
@@ -292,14 +302,16 @@ export class Normalizer {
     if (!deck) return;
     const param = deck.bass.gain;
     const now = this.ctx.currentTime;
-    const center = opts?.center ?? 0.5;
+    const center = opts?.center ?? 0.5, bassCenter = opts?.bassCenter ?? center, keepBoth = !!opts?.keepBoth;
     this.setBassCorner(deck, opts?.corner);
     param.cancelScheduledValues(now);
-    param.setValueAtTime(bassLevel(fadeIn, from, width, center), now);
-    if (seconds <= 0 || from >= 1) param.setValueAtTime(bassLevel(fadeIn, 1, width, center), now);
+    param.setValueAtTime(bassLevel(fadeIn, from, width, bassCenter, keepBoth), now);
+    if (seconds <= 0 || from >= 1) param.setValueAtTime(bassLevel(fadeIn, 1, width, bassCenter, keepBoth), now);
     else {
-      const curve = new Float32Array(CURVE_POINTS);
-      for (let i = 0; i < CURVE_POINTS; i++) curve[i] = bassLevel(fadeIn, from + (1 - from) * i / (CURVE_POINTS - 1), width, center);
+      // Web Audio slides between samples in dB: the crossover (width of the whole mix) must span about 32 of them or the slide re-creates a trough
+      const points = Math.min(BASS_CURVE_MAX, Math.max(CURVE_POINTS, Math.ceil(32 * (1 - from) / Math.max(width, 1e-4)) + 1));
+      const curve = new Float32Array(points);
+      for (let i = 0; i < points; i++) curve[i] = bassLevel(fadeIn, from + (1 - from) * i / (points - 1), width, bassCenter, keepBoth);
       this.startCurve(param, curve, seconds);
     }
     this.swapEq(deck, fadeIn, seconds, from, opts);
@@ -334,7 +346,7 @@ export class Normalizer {
     const now = this.ctx.currentTime;
     this.setBassCorner(deck, progress == null ? null : opts?.corner);
     param.cancelScheduledValues(now);
-    param.setValueAtTime(progress == null ? 0 : bassLevel(fadeIn, Math.min(1, Math.max(0, progress)), width, opts?.center ?? 0.5), now);
+    param.setValueAtTime(progress == null ? 0 : bassLevel(fadeIn, Math.min(1, Math.max(0, progress)), width, opts?.bassCenter ?? opts?.center ?? 0.5, !!opts?.keepBoth), now);
     const levels = progress == null ? { mid: 0, high: 0 } :
       eqLevels(fadeIn, Math.min(1, Math.max(0, progress)), opts?.eq, opts?.center ?? 0.5, opts?.midHold);
     deck.mid.gain.cancelScheduledValues(now);

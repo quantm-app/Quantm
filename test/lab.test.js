@@ -503,16 +503,16 @@ test('a Lab blend sizes the mix in bars, holds the incoming sub until the recipe
   assert.equal(f.style, 'blend');
   assert.equal(f.lab.recipe.id, 'dance:mid:blend:1');
   close(f.seconds, plan.span);
-  assert.deepEqual(f.bassOpts, { center: 0.5, corner: 90, eq: 1 }, 'the Lab blend also hands the mids and highs over with its own centre');
+  assert.deepEqual(f.bassOpts, { center: 0.5, corner: 90, keepBoth: true, eq: 1 }, 'the Lab blend also hands the mids and highs over with its own centre');
   assert.deepEqual(f.shapeIn, { dj: 1, center: 0.5 });
   assert.equal(f.bass, true);
-  assert.deepEqual(calls.find(c => c[0] === 'hold')?.slice(-1)[0], { center: 0.5, corner: 90, eq: 1 });
+  assert.deepEqual(calls.find(c => c[0] === 'hold')?.slice(-1)[0], { center: 0.5, corner: 90, keepBoth: true, eq: 1 });
   const line = p.mixLog.find(e => /^Lab DJ: recipe dance:mid:blend:1 \(from 9 DJ transitions\)/.test(e.text));
   assert.ok(line, p.mixLog.map(e => e.text).join('\n'));
   assert.match(line.text, /32-bar overlap, incoming sub cut for 16 bars, then the bass swap, into "Incoming"/);
   incoming.audio.dispatchEvent({ type: 'playing' });
   const swap = calls.find(c => c[0] === 'swap');
-  assert.deepEqual(swap.slice(-1)[0], { center: 0.5, corner: 90, eq: 1 });
+  assert.deepEqual(swap.slice(-1)[0], { center: 0.5, corner: 90, keepBoth: true, eq: 1 });
   assert.ok(prep);
 });
 
@@ -551,7 +551,7 @@ test('a Lab blend starts on a phrase line, plays at least the Auto mix length an
   p.startCrossfade();
   const f = p.fading;
   close(f.seconds, 8 * bar);
-  assert.deepEqual(f.bassOpts, { center: 0.25, corner: 90, eq: 1 });
+  assert.deepEqual(f.bassOpts, { center: 0.25, corner: 90, keepBoth: true, eq: 1 });
   assert.deepEqual(f.shapeIn, { dj: 1, center: 0.25 });
   const line = p.mixLog.find(e => /^Lab DJ: recipe dance:mid:blend:9/.test(e.text));
   assert.match(line.text, /4-bar overlap, incoming sub cut for 1 bars, then the bass swap \(4-bar recipe, played over 8 bars\), into "Incoming"/);
@@ -768,7 +768,9 @@ test('a Lab blend moves the bass handover and the shelf corner; ordinary blends 
   assert.deepEqual(incoming.frequency.events.at(-1), { v: 90, at: 1 });
   // the incoming bass is still out well before the handover and full soon after it
   assert.ok(level(plain, 0.25) < -20 && level(early, 0.25) > -14 && level(early, 0.1) < -24);
-  assert.ok(level(plain, 0.5) < -10 && level(plain, 0.5) > -16, 'the plain swap is half way at the middle');
+  // the plain swap is a power-complementary crossover: about -3 dB (half the power) at the middle, not the Lab slide's -13 dB
+  assert.ok(level(plain, 0.5) < -2 && level(plain, 0.5) > -4, 'the plain swap is half way at the middle');
+  assert.ok(level(plain, 0.25) <= -26 + 1e-9, 'killed well before the crossover');
   norm.holdBass(b, true, null);
   assert.deepEqual(incoming.frequency.events.at(-1), { v: 220, at: 1 }, 'the full bass comes back with the normal corner');
   assert.equal(incoming.gain.events.at(-1).v, 0);

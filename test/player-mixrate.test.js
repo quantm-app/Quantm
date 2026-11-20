@@ -116,7 +116,7 @@ test('a skip with no rating teaches nothing, during the mix or after it', t => {
   }
 });
 
-test('an unrated song kept through the window still counts as good, and the control goes away', t => {
+test('an unrated song kept through the window learns nothing, and the control goes away', t => {
   const { p, f, events, timers, to } = fixture(t);
   p.beginFade();
   p.finishFade(f);
@@ -127,10 +127,10 @@ test('an unrated song kept through the window still counts as good, and the cont
   assert.equal(mixlearn.stats().transitions, 0);
   f.incoming.audio.currentTime += 20;
   timers.get(p.mixOutcome.timer)();
-  assert.equal(mixlearn.stats().genres['bass:fast'].good, 1);
+  assert.equal(mixlearn.stats().transitions, 0);
   assert.equal(p.mixRating, null);
   assert.deepEqual(events, [{ track: to, style: 'blend' }, null]);
-  assert.match(logs(p)[0], /^You kept "Incoming" after a smooth blend: learning for bass music · 130-160 BPM$/);
+  assert.deepEqual(logs(p), []);
 });
 
 test('rating after the blend finished but before the window ends works and stops the keep check', t => {
@@ -202,4 +202,25 @@ test('the outgoing song genre picks the bucket: mixFamily reads genre, tags and 
   assert.equal(p.mixFamily({ id: 5, title: 'Heavy Riddim' }), 'bass');
   assert.equal(p.mixFamily({ id: 6, title: 'Untitled' }), 'unknown');
   assert.equal(p.mixFamily(null), 'unknown');
+});
+
+test('only thumbs train mixlearn and the pair history: the retention timer records neither, a thumb records both', t => {
+  const { p, f, timers } = fixture(t);
+  const pairs = t.mock.method(p, 'recordPair', () => {});
+  p.beginFade();
+  p.finishFade(f);
+  timers.get(p.mixOutcome.timer)();
+  f.incoming.audio.currentTime += 20;
+  timers.get(p.mixOutcome.timer)();
+  assert.equal(p.mixOutcome, null, 'the window still closes');
+  assert.equal(pairs.mock.callCount(), 0, 'no pair outcome from listening on');
+  assert.equal(mixlearn.stats().transitions, 0, 'no mixlearn outcome from listening on');
+  // an explicit thumb in a fresh window still records both
+  const again = fixture(t);
+  const pairs2 = t.mock.method(again.p, 'recordPair', () => {});
+  again.p.beginFade();
+  assert.equal(again.p.rateMix('good'), true);
+  assert.equal(pairs2.mock.callCount(), 1);
+  assert.equal(pairs2.mock.calls[0].arguments[1], 'good');
+  assert.equal(mixlearn.stats().transitions, 1);
 });

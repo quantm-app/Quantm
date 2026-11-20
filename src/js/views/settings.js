@@ -839,7 +839,7 @@ async function autoMixTab(cleanups) {
           : 'mix done, easing back to its own tempo', tone));
       }
       if (s.outcome) rows.push(row('Verdict', s.outcome.during ? 'mixing: rate it with the thumbs in the player (skipping alone teaches nothing)'
-        : `waiting to see if you keep it or rate it: ${Math.min(20, s.outcome.listened || 0).toFixed(0)} of 20 s listened`));
+        : `thumbs window open for about 20 s of listening (${Math.min(20, s.outcome.listened || 0).toFixed(0)} s so far): only your ratings teach transition preferences`));
     }
     now.replaceChildren(...rows);
   };

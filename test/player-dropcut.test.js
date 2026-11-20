@@ -348,7 +348,7 @@ test('a seek after a landed drop cannot be counted as twenty seconds of listenin
   assert.equal(mixlearn.stats().transitions, 0);
 });
 
-test('completed drop cuts learn good outcomes only after further playback', t => {
+test('completed drop cuts learn nothing from further playback, only from thumbs', t => {
   const { p, f, advance, timers } = fixture(t);
   mixlearn.reset();
   p.beginFade();
@@ -358,7 +358,8 @@ test('completed drop cuts learn good outcomes only after further playback', t =>
   assert.equal(mixlearn.stats().transitions, 0);
   f.incoming.audio.currentTime += 20;
   timers.get(p.mixOutcome.timer)();
-  assert.equal(mixlearn.stats().buckets.mid.styles.dropcut.good, 1);
+  assert.equal(mixlearn.stats().transitions, 0, 'listening on is not a thumbs-up');
+  assert.equal(p.mixOutcome, null);
 });
 
 test('repeated starts and abandoned playing/metadata callbacks cannot schedule a second mix or seek a reused deck', t => {

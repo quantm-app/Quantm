@@ -244,7 +244,7 @@ test('a double drop lands the incoming drop on the outgoing drop, keeps both for
   assert.equal(f.genre, 'doubledrop');
   close(f.seconds, plan.span, 1e-6);
   assert.deepEqual(f.shapeIn, { dj: 1, center: dd.center, inEnd: dd.inEnd });
-  assert.deepEqual(f.bassOpts, { center: dd.center, corner: 90, eq: 0.5 });
+  assert.deepEqual(f.bassOpts, { center: dd.center, corner: 90, keepBoth: true, eq: 0.5 });
   assert.equal(f.bass, true);
   assert.equal(p.mixOutcome.choice.style, 'doubledrop');
   // the drops meet: where the incoming song is when the outgoing song reaches its drop
