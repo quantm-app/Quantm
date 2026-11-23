@@ -996,3 +996,125 @@ for (const genre of [undefined, 'Drum & Bass']) {
     assert.ok(p.planMix(f.outgoing.audio, 201).grid.bpm > 174, 'cached half-time plans are repaired too');
   });
 }
+
+function wrapFallback(t, listLoad) {
+  const { p, f } = fixture(t);
+  const [a, b, c] = [{ id: 21, title: 'A' }, { id: 22, title: 'B' }, { id: 23, title: 'C' }];
+  const added = [{ id: 24, title: 'D' }, { id: 25, title: 'E' }];
+  p.shuffle = true; p.repeat = 'all';
+  const original = [a, b, c];
+  const order = [b, c, a]; // the wrap order captured when the pair was prepared (the outgoing song c is in it)
+  Object.assign(f, { from: c, to: b, fromQueue: original, fromIndex: 2, outgoing: f.outgoing, prep: { auto: true, stream: { track: {} }, track: b, wrap: true, order } });
+  f.outgoing.track = c; f.incoming.track = b;
+  p.queue = order; p.index = 0; // the wrap already moved to the new pass
+  if (listLoad) p.queue = [...order, ...added]; // a whole-list load appended to a new array during the pre-roll
+  f.incoming.audio.readyState = 2;
+  p.fallbackDropCut(f, 'stalled');
+  return { p, a, b, c, added, order };
+}
+
+test('a whole-list load during a wrap pre-roll keeps the added songs when the fallback retries', t => {
+  const { p, a, b, c, added } = wrapFallback(t, true);
+  assert.equal(p.fading, null);
+  assert.equal(p.current, c);
+  assert.equal(p.prepared.dropFailed, true);
+  assert.equal(p.prepared.wrap, true);
+  assert.equal(p.prepared.track, b);
+  assert.equal(p.prepared.order[0], b, 'the retried song stays first');
+  assert.deepEqual([...p.prepared.order].map(x => x.id).sort(), [a, b, c, ...added].map(x => x.id).sort(), 'nothing lost or duplicated');
+  assert.notEqual(p.prepared.order, p.queue);
+});
+
+test('a wrap pre-roll fallback with no list load behaves as before', t => {
+  const { p, c, order } = wrapFallback(t, false);
+  assert.equal(p.current, c);
+  assert.deepEqual(p.queue.map(x => x.id), [21, 22, 23], 'back to the queue the song came from');
+  assert.equal(p.prepared.order, order, 'the captured wrap order is untouched');
+});
+
+test('the rebuilt wrap retry starts from the restored song and plays the retried song next, added songs kept', t => {
+  const { p, b, c, added } = wrapFallback(t, true);
+  assert.equal(p.index, 1, 'the outgoing song sits mid-queue after the load');
+  p.normalizer.addDeck = () => true;
+  p.prepared.stream = { track: {} };
+  const prepared = p.prepared;
+  t.mock.method(p, 'preroll', () => {});
+  t.mock.method(p, 'beginFade', () => {});
+  p.startCrossfade();
+  assert.ok(p.fading, 'the retry launched instead of being cleared');
+  assert.equal(p.current, b, 'the retried song plays next');
+  assert.equal(p.index, 0);
+  assert.equal(p.queue, prepared.order);
+  assert.ok(added.every(x => p.queue.includes(x)), 'D and E stay in the queue');
+  assert.equal(p.queue.length, 5);
+  assert.equal(new Set(p.queue).size, 5);
+  assert.ok(p.queue.includes(c));
+});
+
+test('a whole-list load that kept another object for the retried song cannot corrupt a queue entry', t => {
+  const { p, f } = fixture(t);
+  const a = { id: 21, title: 'A' }, b = { id: 22, title: 'B' }, b2 = { id: 22, title: 'B' }, c = { id: 23, title: 'C' };
+  p.shuffle = true; p.repeat = 'all';
+  const order = [b, c, a];
+  Object.assign(f, { from: c, to: b, fromQueue: [a, b, c], fromIndex: 2, prep: { auto: true, stream: { track: {} }, track: b, wrap: true, order } });
+  f.outgoing.track = c; f.incoming.track = b;
+  p.queue = [a, b2, c]; // shuffle turned off, the load kept the other B object
+  f.incoming.audio.readyState = 2;
+  p.fallbackDropCut(f, 'stalled');
+  assert.equal(p.prepared.order[0], b2, 'the queue entry is used consistently');
+  assert.equal(p.prepared.track, b2);
+  assert.equal(p.prepared.order.filter(x => x === a).length, 1);
+
+  const g = fixture(t);
+  const q = g.p; q.shuffle = true; q.repeat = 'all';
+  Object.assign(g.f, { from: c, fromQueue: [a, b, c], fromIndex: 2, prep: { auto: true, stream: { track: {} }, track: b, wrap: true, order } });
+  q.queue = [a, c, { id: 99 }]; // the retried song is gone entirely
+  g.f.incoming.audio.readyState = 2;
+  q.fallbackDropCut(g.f, 'stalled');
+  assert.equal(q.prepared, null);
+});
+
+function retried(t) {
+  const r = wrapFallback(t, true);
+  r.p.normalizer.addDeck = () => true;
+  r.p.prepared.stream = { track: {} };
+  t.mock.method(r.p, 'preroll', () => {});
+  t.mock.method(r.p, 'beginFade', () => {});
+  return r;
+}
+
+test('a queue edit after the fallback clears the rebuilt retry and keeps the user queue', t => {
+  for (const edit of [
+    p => p.queue.splice(4, 1),                                   // remove an upcoming song
+    p => { p.queue = [...p.queue, { id: 77, title: 'Related' }]; }, // appendRelated-style append
+    p => p.queue.splice(2, 0, { id: 78, title: 'Play next' })]) {
+    const { p } = retried(t);
+    edit(p);
+    const mine = p.queue.slice();
+    p.startCrossfade();
+    assert.equal(p.fading, null);
+    assert.equal(p.prepared, null);
+    assert.deepEqual(p.queue, mine, 'no stale order installed');
+  }
+});
+
+test('turning shuffle off before the fallback drops the retry; changing mode after it rejects the retry', t => {
+  const off = wrapFallback(t, true);
+  off.p.shuffle = false;
+  const { p, f } = fixture(t);
+  const [a, b, c, d] = [{ id: 21 }, { id: 22 }, { id: 23 }, { id: 24 }];
+  p.shuffle = false; p.repeat = 'all';
+  Object.assign(f, { from: c, fromQueue: [a, b, c], fromIndex: 2, prep: { auto: true, stream: { track: {} }, track: b, wrap: true, order: [b, c, a] } });
+  p.queue = [b, c, a, d];
+  f.incoming.audio.readyState = 2;
+  p.fallbackDropCut(f, 'stalled');
+  assert.equal(p.prepared, null);
+  assert.deepEqual(p.queue, [b, c, a, d], 'queue untouched');
+
+  const r = retried(t);
+  r.p.shuffle = false;
+  const mine = r.p.queue.slice();
+  r.p.startCrossfade();
+  assert.equal(r.p.fading, null);
+  assert.deepEqual(r.p.queue, mine);
+});

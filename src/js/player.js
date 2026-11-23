@@ -1987,7 +1987,11 @@ class Player extends Emitter {
     this.prepared = null;
     // the queue may have been edited since we looked ahead; if so, look again
     const valid = prep.wrap
-      ? this.repeat === 'all' && this.index === this.queue.length - 1
+      ? this.repeat === 'all' && (this.index === this.queue.length - 1 ||
+        // a drop-cut retry rebuilt against a queue that grew: it starts from the restored song, not the last one
+        (prep.dropFailed && prep.order && this.index === prep.from && prep.order[0] === prep.track && prep.order.includes(this.current) &&
+          // the queue and shuffle mode must be exactly what the retry order was built from
+          prep.shuffleMode === this.shuffleMode && prep.queueSnap?.length === this.queue.length && prep.queueSnap.every((t, i) => t === this.queue[i])))
       : this.queue[this.index + 1] === prep.track && this.index === prep.from;
     if (!valid) { this.dropPreroll(prep); return; }
 
@@ -2502,6 +2506,22 @@ class Player extends Emitter {
         at = f.fromQueue.indexOf(f.from);
       }
       this.index = at >= 0 ? at : f.fromIndex;
+      let prep = f.prep;
+      if (edited && at >= 0 && prep && prep.wrap && prep.order && this.queue !== f.fromQueue && !this.shuffle) {
+        prep = null; // shuffle was turned off meanwhile: the old shuffled order must not come back
+      } else if (edited && at >= 0 && prep && prep.wrap && prep.order && this.queue !== f.fromQueue) {
+        // the wrap order was captured before the queue changed (e.g. a whole-list load added songs): the kept queue
+        // is the truth, so build the wrap order again from it. The retried song stays first (its stream is resolved).
+        const order = this.wrapOrder();
+        let first = order.indexOf(prep.track);
+        if (first < 0) first = order.findIndex(t => t.id === prep.track.id); // the load may have kept another object for it
+        if (first >= 0) {
+          order.unshift(...order.splice(first, 1));
+          prep = { ...prep, track: order[0], order, shuffleMode: this.shuffleMode, queueSnap: this.queue.slice() };
+        } else {
+          prep = null; // the retry song is gone from the queue: look ahead again
+        }
+      }
       this.active = this.decks.indexOf(f.outgoing);
       this.loadId++;
       this.mixPlan = null;
@@ -2509,7 +2529,7 @@ class Player extends Emitter {
       this.normalizer.startTrack(f.from.id);
       if (this.mixOutcome) clearTimeout(this.mixOutcome.timer);
       this.mixOutcome = null;
-      this.prepared = { ...f.prep, loadId: this.loadId, from: this.index, preroll: null, dropFailed: true };
+      this.prepared = prep && { ...prep, loadId: this.loadId, from: this.index, preroll: null, dropFailed: true };
       if (f.announced) this.emit('transition', { phase: 'end', from: f.from, to: f.to });
       this.logMix('mix', `${reason}: keeping the outgoing song, retrying a smooth blend`);
       this.emit('queue');
