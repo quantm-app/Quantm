@@ -1,5 +1,15 @@
 **🚫 No ads**: no audio ads, banners or promoted tracks. Free and open source.
 
+## What's new in 1.2.7
+
+- **You stay signed in.** SoundCloud's sign-in only lasts a couple of days, and Quantm used to sign you out when it ran out. Quantm now renews it in the background, the same way SoundCloud's website does, and only keeps the new sign-in if it belongs to the same account.
+- **Smoother bass in blends.** During a blend, one song always has its full bass, and the bass changes over to the new song on a bar line. Before, both songs' bass dipped at the same time in the middle of a blend.
+- **Longer blends when songs fit.** When two songs match well in key and tempo, Auto mix can blend them over 16 or 32 bars (up to about 48 seconds) instead of a short fade.
+- **Blends survive a slow connection.** If the next song stalls while it loads, the current song keeps playing at full volume until the new one is really playing, instead of fading into silence.
+- **Drum & bass at the right speed.** Drum & bass, jungle and similar songs are no longer read at half their tempo (for example 87 instead of 175 BPM), so they mix with each other properly.
+- **Auto mix learns only from your thumbs.** Listening on after a transition no longer counts as a thumbs-up. Only the thumbs you give a transition teach Auto mix what you like.
+- **Fixes.** Songs added while a long list loads in the background no longer drop out of a shuffled, repeating queue. Plus smaller Auto mix fixes for vocals, tempo confidence and stalled streams.
+
 ## What's new in 1.2.6
 
 - **Label songs now play.** Most major-label songs on SoundCloud are copy-protected, and Quantm used to lock them. Quantm now plays them at full length, the same way SoundCloud's website does (Widevine). They work with the EQ, the volume normalizer and Auto mix.
