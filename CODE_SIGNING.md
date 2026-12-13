@@ -15,10 +15,4 @@ Every signed file is built by GitHub Actions from this public repository, from a
 
 ## Privacy policy
 
-Quantm does not collect, store or sell any personal data, and it has no analytics or tracking. It only connects to:
-
-- **SoundCloud**, to sign in, browse, and play music with your own SoundCloud account. Your login stays on your computer, encrypted with your operating system's keychain.
-- **GitHub**, to check for new versions of Quantm and download updates.
-- **Discord**, only on your own computer and only when "Discord status" is on in Settings, to show what you're listening to.
-
-Your settings, themes, cue points and listening position are stored only on your computer.
+Quantm has no servers, analytics or tracking, and everything it stores stays on your computer. The full policy, including what is sent to SoundCloud, GitHub, Discord and the import sources, how your sign-in is stored, and how to delete your data, is in [PRIVACY.md](PRIVACY.md).
